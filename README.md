@@ -85,7 +85,7 @@ Pass `--host 0.0.0.0` to `./start.sh` to expose the dev server on your network.
 
 ## Development and deployment
 
-- Checks: `npm run lint`, `npm run typecheck`, `npm test` (68 unit tests), `npm run test:e2e` (205 collected: 58 pass, 147 device-gated skips), `npm run check:bundle` (initial JS 98.25 KB gzip, budget 100 KB).
+- Checks: `npm run lint`, `npm run typecheck`, `npm test` (68 unit tests), `npm run test:e2e` (205 collected: 58 pass, 147 device-gated skips), `npm run check:bundle` (initial JS 97.93 KB gzip, budget 100 KB).
 - Pushes to `main` deploy automatically to GitHub Pages via `.github/workflows/deploy.yml`. The workflow builds with `PAGES_BASE=/heavenchat/` so assets resolve under the project subpath, runs checks, and deploys the artifact. Local builds use `/`.
 - Enable **Settings → Pages → Source: GitHub Actions** once in the repository. GitHub Pages ignores `public/_headers`, but the built-in `<meta>` CSP and referrer policy still apply.
 - Protocol notes: [`docs/PROTOCOL_COMPATIBILITY.md`](docs/PROTOCOL_COMPATIBILITY.md) · Verification log: [`docs/VERIFICATION.md`](docs/VERIFICATION.md).

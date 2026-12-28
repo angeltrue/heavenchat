@@ -1916,6 +1916,7 @@ export class App {
           : sendState.reason;
     r.imageFileInput.disabled = attachDisabled;
     r.composerCommand.classList.toggle('is-active', this.mode === 'command');
+    r.composerCommand.setAttribute('aria-pressed', this.mode === 'command' ? 'true' : 'false');
     r.composerCommand.title = this.mode === 'command' ? 'Command line active' : 'Open command line';
     const modeLabel = this.mode === 'command' ? 'COMMAND' : this.mode === 'insert' ? 'INSERT' : 'NORMAL';
     r.composerIndicator.textContent = this.mode === 'command' ? ':' : '>';
@@ -3322,7 +3323,7 @@ export class App {
     box.append(art);
     box.append(
       createEl('h3', { text: feed.error ? 'Notes could not be loaded' : 'No recent notes' }),
-      createEl('p', { text: feed.error ?? 'Relays returned no geohash-tagged kind-1 notes in this window. Geohash chat lives in channels.' }),
+      createEl('p', { text: feed.error ?? 'No geohash notes found.' }),
     );
     const actions = createEl('div', { class: 'empty-actions' });
     actions.append(
@@ -5982,7 +5983,7 @@ export class App {
       const empty = createEl('div', { class: 'dm-empty' });
       const art = createEl('div', { class: 'empty-mark', attrs: { 'aria-hidden': 'true' } });
       art.append(icon('mail', 28));
-      empty.append(createEl('h3', { text: 'Direct messages' }), createEl('p', { text: 'Choose a conversation or start one with :msg <npub>. Messages use NIP-17 and stay in memory only.' }));
+      empty.append(createEl('h3', { text: 'Direct messages' }), createEl('p', { text: 'Pick a conversation or use :msg <npub>.' }));
       empty.append(
         button('new dm', {
           class: 'btn primary',
@@ -6051,7 +6052,7 @@ export class App {
           const empty = createEl('div', { class: 'dm-empty-thread' });
           const art = createEl('div', { class: 'empty-mark small', attrs: { 'aria-hidden': 'true' } });
           art.append(icon('lock', 20));
-          empty.append(createEl('h3', { text: `No messages with @${this.displayName(peer)}` }), createEl('p', { text: 'Messages use NIP-17 encryption and stay in memory only.' }));
+          empty.append(createEl('h3', { text: `No messages with @${this.displayName(peer)}` }));
           scroll.append(empty);
         }
       } else {
@@ -6618,12 +6619,6 @@ export class App {
     return (this.popup.message as PublicMessage).pubkey;
   }
 
-  private popupAuthorOverride(p: MessageMenuState): string | undefined {
-    if (p.scope === 'chat') return (p.message as ChatMessage).nickname ?? this.geoNicknameFor((p.message as ChatMessage).pubkey);
-    if (p.scope === 'notes') return (p.message as PublicMessage).nickname;
-    return undefined;
-  }
-
   private popupCurrentMessage(): { msg: PublicMessage | DmMessage | ChatMessage; feed?: PublicFeed; scope: 'notes' | 'chat' | 'dm' } | null {
     if (!this.popup) return null;
     if (this.popup.scope === 'dm') {
@@ -6663,8 +6658,6 @@ export class App {
     }
 
     const author = this.popupMessageAuthor();
-    const authorOverride = this.popupAuthorOverride(p);
-    const authorName = p.scope === 'chat' ? this.chatName(author, authorOverride, true) : this.displayName(author, true, authorOverride);
     const isOwn = author === this.auth?.pubkey || (p.scope === 'chat' && author === this.channelChat?.ownPubkey);
     const onNotes = p.scope === 'notes';
     const live = this.popupCurrentMessage();
@@ -6741,6 +6734,7 @@ export class App {
         type: 'button',
         disabled: !!opts.disabled,
         role: 'menuitem',
+        title: opts.disabled ? opts.reason : undefined,
         attrs: { 'aria-label': opts.disabled && opts.reason ? `${label}: ${opts.reason}` : label, 'aria-disabled': opts.disabled ? 'true' : undefined },
         dataset: { menuAction: action.name || label },
       });
@@ -6748,8 +6742,6 @@ export class App {
       ic.append(icon(iconName, 16));
       const tx = createEl('span', { class: 'menu-text' });
       tx.append(createEl('span', { class: 'menu-label', text: label }));
-      if (opts.disabled && opts.reason) tx.append(createEl('span', { class: 'menu-reason', text: opts.reason }));
-      else if (opts.meta) tx.append(createEl('span', { class: 'menu-meta', text: opts.meta }));
       b.append(ic, tx);
       if (!opts.disabled) b.addEventListener('click', action);
       return b;
@@ -6773,7 +6765,7 @@ export class App {
       addItem('Profile', 'user', () => {
         this.closePopup(false);
         this.openProfile(author);
-      }, { meta: `@${authorName}` }),
+      }),
       addItem('Hug', 'hug', () => {
         this.closePopup(false);
         void this.sendActionEmote('hug', author).then((err) => {
@@ -6789,16 +6781,16 @@ export class App {
       addItem(authorIsBlocked ? 'Unblock' : 'Block', 'block', () => {
         this.closePopup(false);
         this.toggleBlock(author);
-      }, { disabled: isOwn, reason: isOwn ? 'You cannot block yourself' : undefined, danger: !authorIsBlocked, meta: `@${authorName}` }),
+      }, { disabled: isOwn, reason: isOwn ? 'You cannot block yourself' : undefined, danger: !authorIsBlocked }),
       addItem('JSON', 'file', () => {
         this.closePopup(false);
         this.openEventJson(p, live?.msg);
-      }, { meta: 'Event JSON' }),
+      }),
       addItem('Copy', 'copy', () => {
         const raw = live?.msg.content ?? p.message.content;
         this.closePopup(true);
         void this.copyToClipboard(raw, 'Message copied.');
-      }, { meta: 'Raw text' }),
+      }),
     );
 
     if (onNotes && isOwn) {
@@ -6806,7 +6798,7 @@ export class App {
         addItem('Delete', 'trash', () => {
           this.closePopup(false);
           void this.deleteOwnPublicMessage(p.messageId);
-        }, { danger: true, meta: 'Publish NIP-09 deletion (best effort)' }),
+        }, { danger: true }),
       );
     }
 
@@ -7101,7 +7093,7 @@ export class App {
       pubkey,
       profileLoading: !cached && !geoOnly,
       profileRefreshing: !!cached && !geoOnly,
-      profileError: geoOnly && !cached ? 'Chat-only identities do not publish kind-0 profiles. Their nickname comes from the message n tag.' : undefined,
+      profileError: geoOnly && !cached ? 'Chat-only identity.' : undefined,
       profileNotFound: geoOnly && !cached,
       avatarLoaded: false,
       bannerLoaded: false,
@@ -7122,7 +7114,7 @@ export class App {
     this.overlay.profileRefreshing = false;
     if (!cached) {
       this.overlay.profileNotFound = true;
-      this.overlay.profileError = 'No kind-0 profile metadata was found on your relays. The person may not have published a profile, or your relays may be offline.';
+      this.overlay.profileError = 'No kind-0 profile found on your relays.';
     } else {
       this.overlay.profileNotFound = false;
       this.overlay.profileError = undefined;
@@ -7222,7 +7214,7 @@ export class App {
       placeholder: 'username',
       attrs: { maxlength: '64', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', 'aria-label': 'Username' },
     });
-    const picLabel = createEl('label', { class: 'field-label', text: 'Profile picture file', attrs: { for: 'own-picture' } });
+    const picLabel = createEl('label', { class: 'field-label', text: 'Picture', attrs: { for: 'own-picture' } });
     const picInput = createEl('input', {
       class: 'image-file-input',
       id: 'own-picture',
@@ -7419,7 +7411,7 @@ export class App {
       body.append(details);
     } else if (!profile) {
       const missing = createEl('div', { class: 'profile-missing', role: 'status' });
-      missing.append(icon('info', 18), createEl('h4', { text: 'No profile' }), createEl('p', { text: ov.profileError ?? 'No kind-0 event found.' }));
+      missing.append(icon('info', 18), createEl('h4', { text: 'No profile' }), createEl('p', { text: ov.profileError ?? 'No kind-0 profile found.' }));
       const retry = button('retry', {
         class: 'btn primary',
         icon: icon('retry', 15),
@@ -7483,7 +7475,8 @@ export class App {
         const hidden = this.isWordFiltered(ln);
         details.append(row(profile.lud16 ? 'Lightning address' : 'LNURL', ln, { copy: hidden ? undefined : ln, mono: true, hidden }));
       }
-      details.append(createEl('p', { class: 'profile-meta', text: `kind-0 · unverified · ${formatFullTime(profile.created_at)}` }));
+      const metaText = this.settings.hideTimestamps ? 'kind-0 · unverified' : `kind-0 · unverified · ${formatStamp(displayTime(profile.created_at))}`;
+      details.append(createEl('p', { class: 'profile-meta', text: metaText, title: this.settings.hideTimestamps ? undefined : formatFullTime(profile.created_at) }));
       const retry = button('refresh', {
         class: 'btn tiny ghost profile-refresh',
         icon: icon('retry', 13),
@@ -7764,7 +7757,6 @@ export class App {
     // ── consolidated username ──
     const userForm = createEl('form', { class: 'settings-form username-form', attrs: { autocomplete: 'off' } });
     const currentBase = profile?.display_name || profile?.name || this.ownBaseName();
-    const userLabel = createEl('label', { class: 'field-label', text: 'username', attrs: { for: 'set-username' } });
     const userInput = createEl('input', {
       class: 'text-input',
       id: 'set-username',
@@ -7790,7 +7782,6 @@ export class App {
     });
     userForm.append(
       createEl('h4', { text: 'Username' }),
-      userLabel,
       userInput,
       userSave,
       userMsg,
@@ -7801,7 +7792,7 @@ export class App {
     const current = createEl('div', { class: 'identity-card' });
     current.append(
       createEl('div', { class: 'id-line' }, createEl('span', { class: 'id-key', text: 'user' }), createEl('span', { class: 'id-val id-name', text: `@${name}` })),
-      createEl('div', { class: 'id-line' }, createEl('span', { class: 'id-key', text: 'signer' }), createEl('span', { class: 'id-val', text: this.signerLabel() + ' · memory only' })),
+      createEl('div', { class: 'id-line' }, createEl('span', { class: 'id-key', text: 'signer' }), createEl('span', { class: 'id-val', text: this.signerLabel() + (canExportSecret(auth.signer) ? ' · saved locally' : ' · session only') })),
       createEl('div', { class: 'id-line' }, createEl('span', { class: 'id-key', text: 'npub' }), createEl('span', { class: 'id-val mono id-npub', text: auth.npub })),
     );
     current.append(button('copy npub', { class: 'btn tiny ghost', onClick: () => void this.copyToClipboard(auth.npub, 'npub copied.') }));
@@ -7854,7 +7845,6 @@ export class App {
     // ── paste an existing secret key ──
     const switchForm = createEl('form', { class: 'settings-form identity-form', attrs: { autocomplete: 'off' } });
     switchForm.append(createEl('h4', { text: 'Import an existing key' }));
-    const keyLabel = createEl('label', { class: 'field-label', text: 'Secret key', attrs: { for: 'identity-key-input' } });
     const keyWrap = createEl('div', { class: 'input-wrap' });
     const keyInputEl = createEl('input', {
       class: 'text-input mono',
@@ -7879,7 +7869,7 @@ export class App {
     });
     keyWrap.append(keyInputEl, showToggle);
     const switchBtn = button(this.identityUi.busy ? 'switching...' : 'use this key', { class: 'btn primary', type: 'submit', icon: icon('key', 14), disabled: this.identityUi.busy });
-    switchForm.append(keyLabel, keyWrap, switchBtn);
+    switchForm.append(keyWrap, switchBtn);
     if (this.identityUi.error) switchForm.append(this.identityErrorEl(this.identityUi.error));
     switchForm.addEventListener('submit', (ev) => {
       ev.preventDefault();
@@ -7914,7 +7904,6 @@ export class App {
 
     // ── remote signer (NIP-46) ──
     const remote = createEl('div', { class: 'identity-remote' });
-    remote.append(createEl('h4', { text: 'Remote signer (NIP-46)' }));
     const modeRow = createEl('div', { class: 'segmented', role: 'tablist', attrs: { 'aria-label': 'Remote signer mode' } });
     for (const m of [
       { id: 'bunker' as const, label: 'bunker token' },
@@ -7999,7 +7988,6 @@ export class App {
 
     // ── browser extension (NIP-07) ──
     const ext = createEl('div', { class: 'identity-extension' });
-    ext.append(createEl('h4', { text: 'Browser extension (NIP-07)' }));
     if (!this.identityUi.extensionAvailable) {
       ext.append(createEl('p', { class: 'settings-note', text: 'No NIP-07 extension detected.' }));
     } else {
@@ -8018,7 +8006,7 @@ export class App {
         }),
       );
     }
-    wrap.append(this.settingsFold('extension', 'browser extension (NIP-07)', ext, this.identityUi.extensionAvailable ? 'available' : 'not detected'));
+    wrap.append(this.settingsFold('extension', 'NIP-07 extension', ext, this.identityUi.extensionAvailable ? 'available' : 'not detected'));
     return wrap;
   }
 
@@ -8027,7 +8015,6 @@ export class App {
     wrap.append(createEl('h3', { text: 'Filters' }));
 
     const words = createEl('div', { class: 'word-filter-block' });
-    words.append(createEl('h4', { text: 'Word filter' }));
     const ta = createEl('textarea', { class: 'text-input textarea words-input', attrs: { rows: 5, 'aria-label': 'Word filter terms, one per line', spellcheck: 'false', placeholder: 'one term per line' } }) as HTMLTextAreaElement;
     ta.value = this.wordFilter.join('\n');
     const msgSlot = createEl('div', { class: 'form-msg-slot', role: 'status' });
@@ -8107,7 +8094,6 @@ export class App {
 
     // ── proof of work (outgoing + restored incoming filters) ──
     const powBlock = createEl('div', { class: 'pow-block' });
-    powBlock.append(createEl('h4', { text: 'Proof of work' }));
     const powForm = createEl('form', { class: 'settings-form pow-form', attrs: { novalidate: 'true' } });
     const mkPowRow = (id: string, label: string, value: number, aria: string): { row: HTMLElement; input: HTMLInputElement } => {
       const row = createEl('div', { class: 'pow-row' });

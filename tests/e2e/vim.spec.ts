@@ -22,7 +22,7 @@ test('Vim pass: normal keys, ":" command line, :q, modes, read-only input, Esc l
   test.skip(testInfo.project.name !== 'desktop', 'desktop flow');
   const seed = buildSeed();
   const now = Math.floor(Date.now() / 1000);
-  const extras = Array.from({ length: 18 }, (_, i) =>
+  const extras = Array.from({ length: 28 }, (_, i) =>
     makeEvent(seed.identities.carol, 1, [['g', 'extrzq']], `Extra geohash note number ${i + 1} with enough words to wrap onto a second line for scrolling.`, now - 3000 + i * 20),
   );
   seed.events.push(...extras);

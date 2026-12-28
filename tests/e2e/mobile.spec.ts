@@ -12,9 +12,33 @@ test('touch flow: random boot, paste key, geohash chat sheet and hug, DMs, full-
   // Switch to the seeded test identity through Settings > account with touch input.
   await switchIdentity(page, seed.identities.me.nsec, 'Tester');
   await expect(page.locator('.home-feed-wrap')).toBeVisible();
+  // Touch devices have no hover: every :hover rule must be gated, and tap highlights stay transparent.
+  expect(await page.evaluate(() => matchMedia('(hover: hover)').matches)).toBe(false);
+  const ungatedHover = await page.evaluate(() => {
+    const found: string[] = [];
+    const walk = (rules: CSSRuleList, hoverGated: boolean) => {
+      for (const rule of Array.from(rules)) {
+        if (rule instanceof CSSMediaRule) walk(rule.cssRules, hoverGated || /hover:\s*hover/.test(rule.conditionText));
+        else if (rule instanceof CSSStyleRule && /:hover/.test(rule.selectorText) && !hoverGated) found.push(rule.selectorText);
+      }
+    };
+    for (const sheet of Array.from(document.styleSheets)) {
+      if (sheet.cssRules) walk(sheet.cssRules, false);
+    }
+    return found;
+  });
+  expect(ungatedHover).toEqual([]);
+  expect(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('-webkit-tap-highlight-color'))).toBe('rgba(0, 0, 0, 0)');
   expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
   // Home rows have no ... trigger, so they keep compact padding instead of a 44px right gutter.
   expect(await page.locator('.home-msg').first().evaluate((el) => parseFloat(getComputedStyle(el).paddingRight))).toBeLessThanOrEqual(20);
+  const homeLineMetrics = await page.locator('.home-msg').first().evaluate((el) => {
+    const cs = getComputedStyle(el);
+    const badge = el.querySelector('.origin-badge')!.getBoundingClientRect();
+    const nick = el.querySelector('.nick')!.getBoundingClientRect();
+    return { pt: cs.paddingTop, pb: cs.paddingBottom, fs: cs.fontSize, lh: cs.lineHeight, badgeH: badge.height, nickH: nick.height };
+  });
+  expect(Math.abs(homeLineMetrics.badgeH - homeLineMetrics.nickH)).toBeLessThanOrEqual(1);
 
   // Join through the footer Join control with touch input (Home has no join form).
   await expect(page.locator('#home-join-input')).toHaveCount(0);
@@ -73,8 +97,29 @@ test('touch flow: random boot, paste key, geohash chat sheet and hug, DMs, full-
   await helpMobile.locator('.overlay-close').tap();
   await expect(helpMobile).toHaveCount(0);
   await expect(page.locator('.mode-chip')).toContainText('NORMAL');
+  await expect(cmdButton).not.toHaveClass(/is-active/);
+  expect(await cmdButton.evaluate((el) => getComputedStyle(el).backgroundColor)).toBe('rgba(0, 0, 0, 0)');
+  // Erasing ':' / emptying the command line returns to NORMAL and clears the [ : ] active state too.
+  await cmdButton.tap();
+  await expect(page.locator('.mode-chip')).toContainText('COMMAND');
+  await page.locator('#composer-input').fill(':');
+  await page.locator('#composer-input').press('Backspace');
+  await expect(page.locator('.mode-chip')).toContainText('COMMAND');
+  await expect(cmdButton).toHaveClass(/is-active/);
+  await page.locator('#composer-input').press('Backspace');
+  await expect(page.locator('.mode-chip')).toContainText('NORMAL');
+  await expect(cmdButton).not.toHaveClass(/is-active/);
+  expect(await cmdButton.evaluate((el) => ({ bg: getComputedStyle(el).backgroundColor, color: getComputedStyle(el).color }))).toMatchObject({ bg: 'rgba(0, 0, 0, 0)' });
   // No mode-description line above the composer on any screen size.
   await expect(page.locator('.composer-hint')).toHaveCount(0);
+  // Home and channel rows share the same vertical line metrics.
+  const chatLineMetrics = await page.locator('.chat-msg').first().evaluate((el) => {
+    const cs = getComputedStyle(el);
+    const nick = el.querySelector('.nick')!.getBoundingClientRect();
+    return { pt: cs.paddingTop, pb: cs.paddingBottom, fs: cs.fontSize, lh: cs.lineHeight, nickH: nick.height };
+  });
+  expect({ pt: chatLineMetrics.pt, pb: chatLineMetrics.pb, fs: chatLineMetrics.fs, lh: chatLineMetrics.lh }).toEqual({ pt: homeLineMetrics.pt, pb: homeLineMetrics.pb, fs: homeLineMetrics.fs, lh: homeLineMetrics.lh });
+  expect(Math.abs(chatLineMetrics.nickH - homeLineMetrics.nickH)).toBeLessThanOrEqual(1);
   // The message menu trigger stays on the text line at the row's right edge (touch target still 44px).
   const firstChatMore = page.locator('.chat-msg .msg-more').first();
   const moreBox = await firstChatMore.boundingBox();
@@ -99,6 +144,9 @@ test('touch flow: random boot, paste key, geohash chat sheet and hug, DMs, full-
   expect(sheetBox!.y + sheetBox!.height).toBeLessThanOrEqual(vp.height + 1);
   expect(sheetBox!.x).toBeGreaterThanOrEqual(0);
   await expect(sheet.locator('.quick-react')).toHaveCount(6);
+  const sheetRowHeights = await sheet.locator('.menu-item').evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().height * 10) / 10));
+  expect(sheetRowHeights.length).toBeGreaterThanOrEqual(6);
+  expect(Math.max(...sheetRowHeights) - Math.min(...sheetRowHeights)).toBeLessThanOrEqual(1);
   // Tap Hug; a reworded action line is sent as kind 20000.
   await sheet.locator('.menu-item', { hasText: /^Hug/ }).tap();
   await expect(page.locator('.chat-msg.action-line', { hasText: /syncs neural nets with bob#/ })).toBeVisible({ timeout: 10_000 });
@@ -167,6 +215,21 @@ test('touch flow: random boot, paste key, geohash chat sheet and hug, DMs, full-
   await expect(page.locator('.dm-item .dm-item-time').first()).toBeHidden();
   await hideTs.uncheck();
   await expect(page.locator('.dm-item .dm-item-time').first()).toBeVisible();
+  // Appearance rows are centered in their 44px touch rows and setting labels align with theme labels.
+  await settings.locator('.settings-tab', { hasText: 'appearance' }).tap();
+  const appearanceLayout = await settings.evaluate((root) => {
+    const option = root.querySelector('.theme-option')!;
+    const themeName = option.querySelector('.theme-name')!.getBoundingClientRect();
+    const checkTitle = root.querySelector('.setting-toggle .check-title')!.getBoundingClientRect();
+    return {
+      alignItems: getComputedStyle(option).alignItems,
+      rowHeight: option.getBoundingClientRect().height,
+      labelDelta: Math.abs(themeName.left - checkTitle.left),
+    };
+  });
+  expect(appearanceLayout.alignItems).toBe('center');
+  expect(appearanceLayout.rowHeight).toBeGreaterThanOrEqual(43.5);
+  expect(appearanceLayout.labelDelta).toBeLessThanOrEqual(2.5);
   await settings.locator('.settings-tab', { hasText: 'filters' }).tap();
   expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
   await page.waitForTimeout(180);

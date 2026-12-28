@@ -130,6 +130,23 @@ test('Notes browser: profile viewer, consolidated username, block/unblock, word 
   await expect(panel).toContainText('alice@example.com');
   await expect(panel).toContainText(/unverified/i);
   await expect(panel.locator('.profile-avatar-img')).toHaveCount(0);
+  // Profile label column is wide enough for Lightning address and stays aligned across rows.
+  const profileLayout = await panel.evaluate((root) => {
+    const rows = Array.from(root.querySelectorAll<HTMLElement>('.profile-row'));
+    const keyWidths = rows.map((row) => Math.round(row.querySelector<HTMLElement>('.profile-key')!.getBoundingClientRect().width));
+    const first = rows[0];
+    const key = first.querySelector<HTMLElement>('.profile-key')!.getBoundingClientRect();
+    const val = first.querySelector<HTMLElement>('.profile-val')!.getBoundingClientRect();
+    return {
+      keyWidths,
+      valRightOfKey: val.left > key.right,
+      metaTitle: root.querySelector('.profile-meta')?.getAttribute('title') ?? '',
+    };
+  });
+  expect(new Set(profileLayout.keyWidths).size).toBe(1);
+  expect(profileLayout.keyWidths[0]).toBeGreaterThan(110);
+  expect(profileLayout.valRightOfKey).toBe(true);
+  expect(profileLayout.metaTitle.length).toBeGreaterThan(10);
   await panel.getByRole('button', { name: /load avatar/i }).click();
   await expect(panel.getByRole('button', { name: /retry avatar/i })).toBeVisible({ timeout: 8000 });
   await panel.getByRole('button', { name: /^refresh$/i }).click();
@@ -347,7 +364,7 @@ test('Home all-messages feed, Notes scroll restore and folder separation between
   test.skip(testInfo.project.name !== 'desktop', 'desktop flow');
   const seed = buildSeed();
   const now = Math.floor(Date.now() / 1000);
-  for (let i = 0; i < 16; i++) {
+  for (let i = 0; i < 24; i++) {
     seed.events.push(makeEvent(seed.identities.carol, 1, [['g', 'extrzq'], ['n', 'carol']], `Extra note ${i + 1} for scrolling with enough words to wrap onto more than one line in the notes browser.`, now - 3000 + i * 20));
   }
   await installFakeRelay(page, seed.events);
