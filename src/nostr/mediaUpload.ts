@@ -29,6 +29,15 @@ export const PUBLIC_IMAGE_SERVERS = [
   'https://blossom.data.haus',
 ] as const;
 
+/** Public BUD-02 Blossom servers for standard public chat/DM images. */
+export const CHAT_IMAGE_SERVERS = [
+  'https://nostr.download',
+  'https://blossom.primal.net',
+  'https://blossom.ditto.pub',
+  'https://blossom.data.haus',
+  'https://blossom.yakihonne.com',
+] as const;
+
 export const BLOSSOM_AUTH_KIND = 24242;
 const AUTH_EXPIRY_SECS = 5 * 60;
 const UPLOAD_TIMEOUT_MS = 45_000;
@@ -442,11 +451,21 @@ export async function encryptAndUploadImage(
   return { marker, descriptor };
 }
 
-/** Upload a metadata-stripped JPEG as a public profile picture; returns its https URL. */
-export async function uploadPublicProfilePicture(image: ProcessedImage, deps: UploadDeps = {}): Promise<string> {
+export interface PublicImageUploadResult {
+  url: string;
+  sha256: string;
+}
+
+/** Upload a metadata-stripped JPEG to Blossom as a public standard image; returns its URL and hash. */
+export async function uploadPublicImage(image: ProcessedImage, deps: UploadDeps = {}): Promise<PublicImageUploadResult> {
   if (!image.bytes.length || image.bytes.length > BITCHAT_MEDIA_MAX) throw new Error('Image is too large.');
   const sha = sha256Hex(image.bytes);
-  const url = await uploadBlossomBlob(image.bytes, 'image/jpeg', sha, deps.servers ?? PUBLIC_IMAGE_SERVERS, deps);
-  if (!isHttpsUrl(url) || url.length > 1000) throw new Error('Upload returned an invalid picture URL.');
-  return url;
+  const url = await uploadBlossomBlob(image.bytes, image.mime, sha, deps.servers ?? CHAT_IMAGE_SERVERS, deps);
+  if (!isHttpsUrl(url) || url.length > 1000) throw new Error('Upload returned an invalid image URL.');
+  return { url, sha256: sha };
+}
+
+/** Upload a metadata-stripped JPEG as a public profile picture; returns its https URL. */
+export async function uploadPublicProfilePicture(image: ProcessedImage, deps: UploadDeps = {}): Promise<string> {
+  return (await uploadPublicImage(image, { ...deps, servers: deps.servers ?? PUBLIC_IMAGE_SERVERS })).url;
 }

@@ -1,12 +1,12 @@
 import { test, expect, type Page } from '@playwright/test';
-import { createHash, webcrypto } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import * as nip19 from 'nostr-tools/nip19';
 import { unwrapEvent as unwrapNip17Event } from 'nostr-tools/nip17';
 import { verifyEvent } from 'nostr-tools/pure';
 import { buildSeed, makeEvent, makeDmWrap, profileEvent, unwrapDmWrap, unwrapLegacyDmWrap } from './seed';
 import { connectionList, installFakeRelay, publishedEvents, publishedOn, pushEvent, seedRelayOnly } from './fake-relay';
 import { bootFresh, dismissToast, enterInsert, joinChannel, openFold, openMessageMenu, openSettings, switchIdentity } from './helpers';
-import { decodeBitchatEmbedded, encodeBitchatEmbedded, parseBitchatMediaMarker, parseBitchatPacket } from '../../src/nostr/embedded';
+import { decodeBitchatEmbedded, encodeBitchatEmbedded, parseBitchatPacket } from '../../src/nostr/embedded';
 import { base64UrlToBytes } from '../../src/utils';
 import { validatedDifficulty } from '../../src/nostr/powCore';
 
@@ -86,17 +86,6 @@ function expectNoJpegMetadata(buf: Buffer): void {
 
 function unwrapWithStandardClient(wrap: any, sk: Uint8Array): { id: string; pubkey: string; kind: number; content: string; tags: string[][] } {
   return unwrapNip17Event(wrap, sk) as unknown as { id: string; pubkey: string; kind: number; content: string; tags: string[][] };
-}
-
-async function decryptBlob(blob: Buffer, keyB64Url: string): Promise<Buffer> {
-  const keyBytes = Buffer.from(keyB64Url, 'base64url');
-  const key = await webcrypto.subtle.importKey('raw', new Uint8Array(keyBytes), { name: 'AES-GCM' }, false, ['decrypt']);
-  const plain = await webcrypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: new Uint8Array(blob.subarray(0, 12)), tagLength: 128 },
-    key,
-    new Uint8Array(blob.subarray(12)),
-  );
-  return Buffer.from(plain);
 }
 
 async function runCommand(page: Page, cmd: string): Promise<void> {
@@ -381,17 +370,26 @@ test('Chat mentions with spaces/symbols, replies, NIP-25 reactions, generic * ac
   const replyContent = `> @bob#${suffix(seed.identities.bob.pk)}: hello from the geohash room\nreplying in channel`;
   await expect.poll(async () => (await publishedEvents(page)).some((e: any) => e.kind === 20000 && e.content === replyContent), { timeout: 10_000 }).toBe(true);
 
-  // Reactions: quick react publishes kind 7 with g/client tags, toggling off publishes kind 5, and incoming reactions render.
+  // Reactions: quick react publishes a mined NIP-25 kind 7 with relay hints, g/k tags and client; toggling off publishes kind 5.
   await openMessageMenu(bobRow);
   await page.locator('.msg-menu .quick-react', { hasText: '🔥' }).click();
   await expect(bobRow.locator('.reaction-chip', { hasText: '🔥' })).toBeVisible({ timeout: 10_000 });
   const reactionEv = (await publishedEvents(page)).find((e: any) => e.kind === 7 && e.content === '🔥');
   expect(reactionEv).toBeTruthy();
-  expect(reactionEv.tags).toEqual(expect.arrayContaining([['e', bobRowId, '', seed.identities.bob.pk], ['g', 'u4pruy'], ['client', 'heaven']]));
+  const reactionETag = reactionEv.tags.find((t: string[]) => t[0] === 'e');
+  expect(reactionETag?.slice(0, 2)).toEqual(['e', bobRowId]);
+  expect(reactionETag?.[2]).toMatch(/^wss:\/\//);
+  expect(reactionETag?.[3]).toBe(seed.identities.bob.pk);
+  expect(reactionEv.tags).toEqual(expect.arrayContaining([['p', seed.identities.bob.pk, reactionETag?.[2]], ['k', '20000'], ['g', 'u4pruy'], ['client', 'heaven']]));
+  expect(reactionEv.tags.find((t: string[]) => t[0] === 'nonce')?.[2]).toBe('12');
+  expect(validatedDifficulty(reactionEv)).toBeGreaterThanOrEqual(12);
   const ownChatPubkey = (await publishedEvents(page)).find((e: any) => e.kind === 20000 && e.content === replyContent)?.pubkey;
   expect(reactionEv.pubkey).toBe(ownChatPubkey);
   await pushEvent(page, makeEvent(seed.identities.carol, 7, [['e', bobRowId, '', seed.identities.bob.pk], ['p', seed.identities.bob.pk], ['k', '20000'], ['g', 'u4pruy']], '🎉', now + 5));
   await expect(bobRow.locator('.reaction-chip', { hasText: '🎉' })).toBeVisible({ timeout: 10_000 });
+  // A NIP-25 reaction without a g tag (e.g. from a standard client) is still matched by target event id.
+  await pushEvent(page, makeEvent(seed.identities.carol, 7, [['e', bobRowId], ['p', seed.identities.bob.pk], ['k', '20000']], '👏', now + 6));
+  await expect(bobRow.locator('.reaction-chip', { hasText: '👏' })).toBeVisible({ timeout: 10_000 });
   await bobRow.locator('.reaction-chip', { hasText: '🔥' }).click();
   await expect(bobRow.locator('.reaction-chip', { hasText: '🔥' })).toHaveCount(0);
   await expect.poll(async () => (await publishedEvents(page)).some((e: any) => e.kind === 5 && e.tags.some((t: string[]) => t[0] === 'e' && t[1] === reactionEv.id) && e.tags.some((t: string[]) => t[0] === 'g' && t[1] === 'u4pruy')), { timeout: 5000 }).toBe(true);
@@ -421,6 +419,11 @@ test('Chat mentions with spaces/symbols, replies, NIP-25 reactions, generic * ac
   await expect(homeReply.locator('.quoted-reply')).toContainText('hello from the geohash room');
   await expect(homeReply.locator('.msg-text')).toHaveText('replying in channel');
   await expect(homeReply.locator('.msg-text')).not.toContainText('> @');
+  // Home shows the same geohash chat reaction chips.
+  const homeBob = page.locator('.home-msg', { hasText: 'hello from the geohash room' });
+  await expect(homeBob.locator('.reaction-chip', { hasText: '🎉' })).toBeVisible();
+  await expect(homeBob.locator('.reaction-chip', { hasText: '👏' })).toBeVisible();
+  await expect(homeBob.locator('.reaction-chip', { hasText: '🔥' })).toHaveCount(0);
 });
 
 test('DM reply quotes the rumor and JSON viewer shows the decrypted message event', async ({ page }, testInfo) => {
@@ -1197,7 +1200,7 @@ test('Compact [react:<id8>:<emoji>] control messages collapse into toggleable re
 });
 
 
-test('Encrypted image files send in geohash chat and DMs via Blossom with marker text hidden', async ({ page }, testInfo) => {
+test('Image files send in geohash chat and DMs via Blossom as public NIP-92 images', async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== 'desktop', 'desktop flow');
   const seed = buildSeed();
   await installFakeRelay(page, seed.events);
@@ -1229,7 +1232,7 @@ test('Encrypted image files send in geohash chat and DMs via Blossom with marker
     const found = uploads.find((u) => sha256HexNode(u.body) === match?.[1]);
     await route.fulfill({
       status: found ? 200 : 404,
-      headers: { ...CORS_HEADERS, 'content-type': 'application/octet-stream' },
+      headers: { ...CORS_HEADERS, 'content-type': found ? 'image/jpeg' : 'text/plain' },
       body: found ? found.body : Buffer.from('missing'),
     });
   });
@@ -1244,69 +1247,67 @@ test('Encrypted image files send in geohash chat and DMs via Blossom with marker
   await expect(page.locator('#toast-root .toast')).toContainText('Unsupported image', { timeout: 5000 });
   expect(uploads).toHaveLength(0);
 
-  // Channel image: re-encoded JPEG is encrypted, uploaded as opaque ciphertext, and sent as a media marker.
+  // Channel image: re-encoded metadata-free JPEG uploaded publicly and sent as a standard URL + imeta tag.
   await page.locator('#image-file-input').setInputFiles({ name: 'sunset.png', mimeType: 'image/png', buffer: Buffer.from(PNG_1X1_BASE64, 'base64') });
   await expect(page.locator('#toast-root .toast')).toContainText('Image sent.', { timeout: 10_000 });
   expect(uploads).toHaveLength(1);
-  expect(uploads[0]!.contentType).toBe('application/octet-stream');
+  expect(uploads[0]!.contentType).toBe('image/jpeg');
+  expect(uploads[0]!.body.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
   expect(uploads[0]!.auth.kind).toBe(24242);
   expect(verifyEvent(uploads[0]!.auth)).toBe(true);
   expect(uploads[0]!.auth.pubkey).not.toBe(seed.identities.me.pk);
   const uploadedHash = sha256HexNode(uploads[0]!.body);
   expect(uploads[0]!.auth.tags).toEqual(expect.arrayContaining([['t', 'upload'], ['x', uploadedHash]]));
-  const chatPublished = (await publishedEvents(page)).filter((e: any) => e.kind === 20000 && typeof e.content === 'string' && e.content.startsWith('[bitchat-media:v1:'));
+  const chatUrl = `https://blossom.test/blob/${uploadedHash}`;
+  const chatPublished = (await publishedEvents(page)).filter((e: any) => e.kind === 20000 && e.content === chatUrl);
   expect(chatPublished).toHaveLength(1);
-  const chatDescriptor = parseBitchatMediaMarker(chatPublished[0].content)!;
-  expect(chatDescriptor).toMatchObject({
-    v: 1,
-    u: `https://blossom.test/blob/${uploadedHash}`,
-    h: uploadedHash,
-    m: 'image/jpeg',
-    n: 'sunset.jpg',
-  });
-  expect(chatDescriptor.s).toBeGreaterThan(0);
-  expect(chatDescriptor.p).toMatch(/^[0-9a-f]{64}$/);
+  expect(chatPublished[0].content).not.toContain('[bitchat-media:');
+  const chatImeta = chatPublished[0].tags.find((t: string[]) => t[0] === 'imeta');
+  expect(chatImeta).toEqual(expect.arrayContaining(['imeta', `url ${chatUrl}`, 'm image/jpeg', `x ${uploadedHash}`, 'alt sunset.jpg']));
+  expect(chatImeta?.some((v: string) => /^dim \d+x\d+$/.test(v))).toBe(true);
+  expect(chatImeta?.some((v: string) => /^size \d+$/.test(v))).toBe(true);
   const chatRow = page.locator('.chat-msg.own').last();
-  await expect(chatRow.locator('.msg-text')).toHaveCount(0);
+  await expect(chatRow.locator('.msg-link')).toHaveAttribute('href', chatUrl);
   await expect(chatRow).not.toContainText('[bitchat-media:');
   await expect(chatRow.locator('.media-load-btn')).toContainText(/load image/i);
   await chatRow.locator('.media-load-btn').click();
   const chatImg = chatRow.locator('img.media-img');
   await expect(chatImg).toBeVisible();
+  await expect(chatImg).toHaveAttribute('src', chatUrl);
   await expect.poll(async () => chatImg.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0), { timeout: 6000 }).toBe(true);
-  await expect(chatRow.locator('.media-caption')).toContainText('sunset.jpg');
-  await expect(chatRow.locator('.media-caption')).toContainText('decrypted locally');
+  await expect(chatRow.locator('.media-caption')).toContainText('blossom.test');
   await expect(chatRow.locator('.media-hide-btn')).toBeVisible();
   await chatRow.locator('.media-hide-btn').click();
   await expect(chatRow.locator('img.media-img')).toHaveCount(0);
   await expect(chatRow.locator('.media-load-btn')).toContainText(/load image/i);
 
-  // The stored Home row also hides the marker text and offers the click-to-load preview.
+  // The stored Home row keeps the standard URL + imeta preview without any marker text.
   await page.locator('.logo-btn').click();
   const homeRow = page.locator('.home-msg').last();
-  await expect(homeRow.locator('.msg-text')).toHaveCount(0);
+  await expect(homeRow.locator('.msg-link')).toHaveAttribute('href', chatUrl);
   await expect(homeRow).not.toContainText('[bitchat-media:');
-  await expect(homeRow.locator('.media-load-btn')).toBeVisible();
+  await expect(homeRow.locator('.media-load-btn')).toContainText(/load image/i);
 
-  // DM image: Bob receives a NIP-17 rumor carrying the same encrypted marker.
+  // DM image: Bob receives a standard NIP-17 plaintext rumor with the URL and imeta tag.
   await page.locator('.footer-nav .nav-btn[aria-label="Direct messages"]').click();
   await page.locator('.dm-item', { hasText: 'Bob' }).click();
   await expect(page.locator('.dm-thread-pane')).toContainText('Hey! This is Bob');
   await page.locator('#image-file-input').setInputFiles({ name: 'dm-photo.png', mimeType: 'image/png', buffer: Buffer.from(PNG_1X1_BASE64, 'base64') });
   await expect(page.locator('#toast-root .toast')).toContainText('Image sent.', { timeout: 10_000 });
   expect(uploads).toHaveLength(2);
+  const dmUrl = `https://blossom.test/blob/${sha256HexNode(uploads[1]!.body)}`;
   const dmRow = page.locator('.dm-msg.own').last();
-  await expect(dmRow.locator('.msg-text')).toHaveCount(0);
+  await expect(dmRow.locator('.msg-link')).toHaveAttribute('href', dmUrl);
   await expect(dmRow).not.toContainText('[bitchat-media:');
   await expect(dmRow.locator('.media-load-btn')).toContainText(/load image/i);
-  let dmMarker: string | null = null;
+  let dmRumor: any = null;
   await expect.poll(async () => {
-    const wraps = (await publishedEvents(page)).filter((e: any) => e.kind === 1059);
+    const wraps = (await publishedEvents(page)).filter((e: any) => e.kind === 1059 && !String(e.content).startsWith('v2:'));
     for (const w of wraps) {
       try {
         const { rumor } = unwrapDmWrap(w, seed.identities.bob.sk);
-        if (typeof rumor.content === 'string' && rumor.content.startsWith('[bitchat-media:v1:')) {
-          dmMarker = rumor.content;
+        if (rumor.content === dmUrl) {
+          dmRumor = rumor;
           return true;
         }
       } catch {
@@ -1315,7 +1316,9 @@ test('Encrypted image files send in geohash chat and DMs via Blossom with marker
     }
     return false;
   }, { timeout: 10_000 }).toBe(true);
-  expect(parseBitchatMediaMarker(dmMarker!)).toMatchObject({ m: 'image/jpeg', n: 'dm-photo.jpg', u: `https://blossom.test/blob/${sha256HexNode(uploads[1]!.body)}` });
+  expect(dmRumor.content).not.toContain('[bitchat-media:');
+  const dmImeta = dmRumor.tags.find((t: string[]) => t[0] === 'imeta');
+  expect(dmImeta).toEqual(expect.arrayContaining(['imeta', `url ${dmUrl}`, 'm image/jpeg']));
 });
 
 test('Bitchat-compatible DMs: embedded inbound decodes, replies use standard plaintext NIP-17 for native and standard peers', async ({ page }, testInfo) => {
@@ -1414,7 +1417,7 @@ test('Bitchat-compatible DMs: embedded inbound decodes, replies use standard pla
   expect(bobRumor.content.startsWith('bitchat1:')).toBe(false);
 });
 
-test('Encrypted chat images and profile pictures strip EXIF, XMP, ICC, IPTC and comment metadata', async ({ page }, testInfo) => {
+test('Public chat images and profile pictures strip EXIF, XMP, ICC, IPTC and comment metadata', async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== 'desktop', 'desktop flow');
   const seed = buildSeed();
   await installFakeRelay(page, seed.events);
@@ -1457,7 +1460,7 @@ test('Encrypted chat images and profile pictures strip EXIF, XMP, ICC, IPTC and 
     const index = chatUploads.findIndex((b) => sha256HexNode(b) === sha);
     await route.fulfill({
       status: index >= 0 ? 200 : 404,
-      headers: { ...CORS_HEADERS, 'content-type': 'application/octet-stream' },
+      headers: { ...CORS_HEADERS, 'content-type': index >= 0 ? 'image/jpeg' : 'text/plain' },
       body: index >= 0 ? chatUploads[index]! : Buffer.from('missing'),
     });
   });
@@ -1479,22 +1482,25 @@ test('Encrypted chat images and profile pictures strip EXIF, XMP, ICC, IPTC and 
   await page.locator('.overlay-close').click();
   await dismissToast(page);
 
-  // Chat image: client-side encryption blob contains a metadata-free JPEG plaintext.
+  // Chat image: uploaded public JPEG is metadata-free and announced with standard imeta tags.
   await joinChannel(page, 'u4pruy');
   await page.locator('#image-file-input').setInputFiles({ name: 'exif-photo.jpg', mimeType: 'image/jpeg', buffer: metadataJpeg() });
   await expect(page.locator('#toast-root .toast')).toContainText('Image sent.', { timeout: 10_000 });
   expect(chatUploads).toHaveLength(1);
-  const published = (await publishedEvents(page)).filter((e: any) => e.kind === 20000 && typeof e.content === 'string' && e.content.startsWith('[bitchat-media:v1:'));
+  expect(chatUploads[0]!.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
+  expectNoJpegMetadata(chatUploads[0]!);
+  const uploadedSha = sha256HexNode(chatUploads[0]!);
+  const uploadedUrl = `https://blossom.test/blob/${uploadedSha}`;
+  const published = (await publishedEvents(page)).filter((e: any) => e.kind === 20000 && e.content === uploadedUrl);
   expect(published).toHaveLength(1);
-  const desc = parseBitchatMediaMarker(published[0].content)!;
-  expect(desc).toMatchObject({ m: 'image/jpeg', n: 'exif-photo.jpg', h: sha256HexNode(chatUploads[0]!) });
-  const plain = await decryptBlob(chatUploads[0]!, desc.k);
-  expect(sha256HexNode(plain)).toBe(desc.p);
-  expectNoJpegMetadata(plain);
+  expect(published[0].content).not.toContain('[bitchat-media:');
+  const imeta = published[0].tags.find((t: string[]) => t[0] === 'imeta');
+  expect(imeta).toEqual(expect.arrayContaining(['imeta', `url ${uploadedUrl}`, 'm image/jpeg', `x ${uploadedSha}`, 'alt exif-photo.jpg']));
   const row = page.locator('.chat-msg.own').last();
   await row.locator('.media-load-btn').click();
   const img = row.locator('img.media-img');
   await expect(img).toBeVisible();
+  await expect(img).toHaveAttribute('src', uploadedUrl);
   await expect.poll(async () => img.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0), { timeout: 6000 }).toBe(true);
 });
 

@@ -11,6 +11,7 @@ import {
   encryptAndUploadImage,
   stripJpegMetadata,
   uploadBlossomBlob,
+  uploadPublicImage,
   uploadPublicProfilePicture,
 } from '../../src/nostr/mediaUpload';
 import { base64ToBytes, bytesToBase64Url, sha256Hex, utf8Bytes } from '../../src/utils';
@@ -248,6 +249,11 @@ describe('Blossom media upload', () => {
     expect(seen!.url).toBe('https://blossom.test/upload');
     expect(seen!.contentType).toBe('image/jpeg');
     expect(seen!.body).toEqual(bytes);
+    const publicImage = await uploadPublicImage(
+      { bytes, mime: 'image/jpeg', name: 'photo.jpg', width: 128, height: 128 },
+      { fetchImpl, servers: ['https://blossom.test'], now: 43 },
+    );
+    expect(publicImage).toEqual({ url: 'https://cdn.test/avatar.jpg', sha256: hash });
   });
 });
 

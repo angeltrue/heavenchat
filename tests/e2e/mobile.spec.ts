@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { installFakeRelay, publishedEvents, pushEvent } from './fake-relay';
-import { buildSeed, makeDmWrap } from './seed';
+import { buildSeed, makeDmWrap, makeEvent } from './seed';
 import { bootFresh, openFold, switchIdentity } from './helpers';
 
 test('touch flow: random boot, paste key, geohash chat sheet and hug, DMs, full-screen settings', async ({ page }, testInfo) => {
@@ -161,6 +161,28 @@ test('touch flow: random boot, paste key, geohash chat sheet and hug, DMs, full-
   await sheet.locator('.menu-item', { hasText: /^Hug/ }).tap();
   await expect(page.locator('.chat-msg.action-line', { hasText: /syncs neural nets with bob#/ })).toBeVisible({ timeout: 10_000 });
   await expect.poll(async () => (await publishedEvents(page)).some((e: any) => e.kind === 20000 && e.content.startsWith('* 🫂 Tester syncs neural nets with bob#') && e.content.endsWith(' *')), { timeout: 10_000 }).toBe(true);
+
+  // When the mobile viewport shrinks (virtual keyboard), a bottom-pinned chat stays pinned to the latest row.
+  const nowBulk = Math.floor(Date.now() / 1000);
+  const bulk = Array.from({ length: 28 }, (_, i) =>
+    makeEvent(seed.identities.carol, 20000, [['g', 'u4pruy'], ['n', 'carol']], `keyboard filler ${i}`, nowBulk + i + 2),
+  );
+  await page.evaluate((evs) => {
+    const t = (window as any).__heavenTest;
+    for (const ev of evs) t.push(ev);
+  }, bulk);
+  const fillerLast = page.locator('.chat-msg', { hasText: 'keyboard filler 27' });
+  await expect(fillerLast).toBeVisible({ timeout: 10_000 });
+  const chatScroll = page.locator('.chat-wrap .feed-scroll');
+  await expect.poll(async () => chatScroll.evaluate((el) => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop))).toBeLessThanOrEqual(4);
+  expect(await chatScroll.evaluate((el) => el.scrollHeight - el.clientHeight)).toBeGreaterThan(100);
+  const vpBefore = page.viewportSize()!;
+  await page.setViewportSize({ width: vpBefore.width, height: Math.max(320, vpBefore.height - 300) });
+  await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+  await expect.poll(async () => chatScroll.evaluate((el) => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop))).toBeLessThanOrEqual(4);
+  await page.setViewportSize(vpBefore);
+  await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+  await expect.poll(async () => chatScroll.evaluate((el) => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop))).toBeLessThanOrEqual(4);
 
   // Footer nav → DMs; open Bob; thread takes over; send via tap; Bob replies live; back to list.
   await page.locator('.footer-nav .nav-btn[aria-label="Direct messages"]').tap();

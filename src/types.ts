@@ -121,6 +121,9 @@ export interface ChannelChat {
   relays: string[];
   subscription?: { close(): void };
   reactionSub?: { close(): void };
+  reactionTargetSubs?: { close(): void }[];
+  reactionTargetSubscribed?: Set<string>;
+  reactionTargetTimer?: number;
   reactions: Map<string, ReactionInfo>;
   pendingReactions?: { target: string; emoji: string; pubkey: string; eventId: string }[];
   participants: Map<string, GeoParticipant>;

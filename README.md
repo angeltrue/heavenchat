@@ -57,8 +57,8 @@ Pass `--host 0.0.0.0` to `./start.sh` to expose the dev server on your network.
 - **Notes:** separate read-only kind-1 browser across all geohashes or a single channel.
 - **DMs:** NIP-17 encrypted messages with kind-10050/NIP-65 relay discovery, Bitchat/glub dual-format compatibility, click-to-load media, and historical replay that stays read.
 - **Identity and signers:** remembered random `angelNNNN` key, local key import/export, NIP-07 extension, and lazy NIP-46 remote signer.
-- **Media:** metadata-stripped JPEG uploads to Blossom (BUD-02) encrypted with AES-256-GCM, public profile picture upload, and click-to-load media previews with a **hide** control to unload them again.
-- **Filters and appearance:** word filter, blocked users, NIP-13 proof-of-work (worker-mined outgoing geohash chat and DM wraps, incoming minimums), seven monochrome 24-shade schemes (default **Aperture** amber), and a scanlines/glow toggle.
+- **Media:** metadata-stripped JPEG uploads to standard public Blossom URLs with NIP-92 `imeta` tags (displayed by other clients), click-to-load inbound/Bitchat media, public profile picture upload, and a **hide** control to unload previews again.
+- **Filters and appearance:** word filter, blocked users, NIP-13 proof-of-work (worker-mined outgoing geohash chat, reactions and DM wraps, incoming minimums), seven monochrome 24-shade schemes (default **Aperture** amber), and a scanlines/glow toggle.
 - **Privacy:** a Privacy settings tab with **Hide timestamps** (hides message times, DM list times, day separators and timestamp screen-reader labels locally) and **Hide filtered messages** (omits word-filtered message rows entirely instead of showing placeholders); both persist locally while leaving protocol events unchanged.
 - **Vim-style shell:** NORMAL/INSERT/COMMAND modes, footer-only navigation, `:` commands, message menu, and panic wipe (`Ctrl+Shift+X`, `ZQ`, `:panic`).
 

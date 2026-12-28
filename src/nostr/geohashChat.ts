@@ -93,12 +93,14 @@ export function buildGeohashChatTemplate(opts: {
   geohash: string;
   nickname: string;
   createdAt?: number;
+  extraTags?: string[][];
 }): EventTemplate {
   const geohash = opts.geohash.trim().toLowerCase();
   const nick = normalizeNickname(opts.nickname);
   const tags: string[][] = [['g', geohash]];
   if (nick) tags.push(['n', nick]);
   tags.push(['client', 'heaven']);
+  if (opts.extraTags?.length) tags.push(...opts.extraTags);
   return {
     kind: KINDS.ephemeral,
     created_at: opts.createdAt ?? Math.floor(Date.now() / 1000),

@@ -410,6 +410,8 @@ test('Home all-messages feed, Notes scroll restore and folder separation between
   for (let i = 0; i < 24; i++) {
     seed.events.push(makeEvent(seed.identities.carol, 1, [['g', 'extrzq'], ['n', 'carol']], `Extra note ${i + 1} for scrolling with enough words to wrap onto more than one line in the notes browser.`, now - 3000 + i * 20));
   }
+  // Standard NIP-25 reaction without a g tag: fetched by target id on both Home and the channel.
+  seed.events.push(makeEvent(seed.identities.carol, 7, [['e', seed.ids.chat1], ['p', seed.identities.alice.pk], ['k', '20000']], '👏', now - 100));
   await installFakeRelay(page, seed.events);
   await bootFresh(page);
   await expect(page.locator('.home-feed-wrap')).toBeVisible();
@@ -418,10 +420,12 @@ test('Home all-messages feed, Notes scroll restore and folder separation between
   await expect(page.locator('.home-msg')).toHaveCount(4, { timeout: 10_000 });
   await expect(page.locator('.home-msg .origin-badge', { hasText: '#u4pruy' })).toHaveCount(3);
   await expect(page.locator('.home-msg .origin-badge', { hasText: '#dr5reg' })).toHaveCount(1);
+  await expect(page.locator('.home-msg', { hasText: 'Morning from geohash chat!' }).locator('.reaction-chip', { hasText: '👏' })).toBeVisible({ timeout: 10_000 });
   await expect(page.locator('#home-join-input')).toHaveCount(0);
   await expect(page.locator('.home-feed-wrap .empty-state')).toHaveCount(0);
   await joinChannel(page, 'u4pruy');
   await expect(page.locator('.chat-msg')).toHaveCount(3, { timeout: 10_000 });
+  await expect(page.locator('.chat-msg', { hasText: 'Morning from geohash chat!' }).locator('.reaction-chip', { hasText: '👏' })).toBeVisible({ timeout: 10_000 });
   await page.locator('.footer-nav .nav-btn[aria-label="Home"]').click();
   await expect(page.locator('.top-title')).toHaveText('Home');
   await expect(page.locator('.home-msg')).toHaveCount(4);

@@ -28,6 +28,7 @@ import type {
   Profile,
   PublicFeed,
   PublicMessage,
+  ReactionInfo,
   ReplyRef,
   Settings,
   SettingsTab,
@@ -516,6 +517,12 @@ export class App {
   private popupTrigger: HTMLElement | null = null;
   private reactionPending = new Set<string>();
   private publicPendingReactionEvents = new Map<string, Event[]>();
+  private geoReactions = new Map<string, ReactionInfo>();
+  private homeReactionSubs: PoolSub[] = [];
+  private homeReactionSubscribed = new Set<string>();
+  private homeReactionWanted = new Map<string, string>();
+  private homeReactionTimer: number | null = null;
+  private homeReactionFlushed = false;
 
   private dm: DmRuntime = {
     convs: new Map(),
@@ -563,6 +570,7 @@ export class App {
 
   private toastTimer: number | null = null;
   private toastPeer: string | null = null;
+  private appHeight = 0;
   private refs: ShellRefs | null = null;
   private globalClickHandler: ((ev: MouseEvent) => void) | null = null;
   private globalKeyHandler: ((ev: KeyboardEvent) => void) | null = null;
@@ -1368,6 +1376,8 @@ export class App {
     this.publicStatus.clear();
     this.reactionPending.clear();
     this.publicPendingReactionEvents.clear();
+    this.geoReactions.clear();
+    this.closeHomeReactionSubs();
     this.notesRefreshing = false;
   }
 
@@ -2076,7 +2086,9 @@ export class App {
 
   private leaveCurrentView(): void {
     this.navigationTick++;
-    if (this.view === 'notes') {
+    if (this.view === 'home') {
+      this.closeHomeReactionSubs();
+    } else if (this.view === 'notes') {
       this.saveNotesScroll();
       this.stopNotesTimer();
       this.cleanupFeedSubs(this.notesFeed);
@@ -2264,6 +2276,7 @@ export class App {
       if (row) frag.append(row);
     }
     scroll.append(frag);
+    this.scheduleHomeReactionSubs(clean.map(({ geohash, record }) => ({ geohash, msg: record })));
     if (scroll.querySelectorAll('.home-msg').length > DEFAULTS.maxMessagesPerView + 30) {
       this.scheduleHomeRefresh();
     } else if (wasAtBottom || !last) {
@@ -2488,7 +2501,9 @@ export class App {
       loading: true,
       loaded: false,
       relays: [...new Set([...closestGeoRelays(geohash, DEFAULTS.geoChannelRelays), ...this.settings.relays])],
-      reactions: new Map(),
+      reactions: this.geoReactions,
+      reactionTargetSubs: [],
+      reactionTargetSubscribed: new Set(),
       pendingReactions: [],
       participants: new Map(),
       ownPubkey: this.auth?.pubkey,
@@ -2667,6 +2682,7 @@ export class App {
     chat.subscription = undefined;
     chat.reactionSub?.close();
     chat.reactionSub = undefined;
+    this.closeChatReactionTargetSubs(chat);
     this.channelChat = null;
     this.flushGeoHistory();
   }
@@ -2735,6 +2751,7 @@ export class App {
     const added = this.insertChatMessage(chat, msg);
     if (!added) return;
     if (chat.loading) return; // render once after EOSE/history replay
+    this.scheduleChatReactionTargets(chat);
     if (this.view === 'channel' && this.channelChat === chat) {
       if (added.atEnd && !added.trimmed) this.appendChatRowLive(chat, msg);
       else this.rerenderChatPreserving(chat);
@@ -2757,6 +2774,7 @@ export class App {
       chat.loaded = true;
       if (error && chat.messages.size === 0) chat.error = error;
       if (session !== this.session || this.channelChat !== chat) return;
+      this.scheduleChatReactionTargets(chat, true);
       if (this.view === 'channel') {
         this.renderCurrentView();
         this.updateChrome();
@@ -2821,10 +2839,11 @@ export class App {
     chat.subscription = undefined;
     chat.reactionSub?.close();
     chat.reactionSub = undefined;
+    this.closeChatReactionTargetSubs(chat);
     if (clear) {
+      for (const id of chat.messages.keys()) chat.reactions.delete(id);
       chat.messages.clear();
       chat.order = [];
-      chat.reactions.clear();
       chat.pendingReactions = [];
       chat.participants.clear();
       chat.seenRaw.clear();
@@ -3416,7 +3435,7 @@ export class App {
     const row = createEl('article', {
       class: `msg home-msg u${color}${action ? ' action-line' : ''}`,
       attrs: { 'aria-label': this.messageAria(ariaBase, stored.created_at) },
-      dataset: { messageId: stored.id, author: stored.pubkey, createdAt: String(stored.created_at), day: dayKey(dtime), scope: 'home', ariaBase },
+      dataset: { messageId: stored.id, author: stored.pubkey, geohash, createdAt: String(stored.created_at), day: dayKey(dtime), scope: 'home', ariaBase },
     });
     const body = createEl('div', { class: 'msg-body' });
     if (quoted) body.append(this.buildQuotedReplyEl(quoted));
@@ -3458,6 +3477,9 @@ export class App {
     time.textContent = formatStamp(dtime);
     flow.append(time);
     body.append(flow);
+    const reactions = createEl('div', { class: 'reactions-row', dataset: { reactionsFor: stored.id } });
+    this.fillReactionsRow(reactions, this.geoReactions.get(stored.id) ?? this.emptyReactions(), stored.id, 'home');
+    body.append(reactions);
     if (!filtered) {
       const media = this.buildMediaSection(extractMedia(bodyText, stored.tags ?? []), stored.id);
       if (media) body.append(media);
@@ -3504,6 +3526,7 @@ export class App {
       }
       scroll.append(frag);
     }
+    this.scheduleHomeReactionSubs(items);
     scroll.scrollTop = prevAtBottom ? scroll.scrollHeight : prevTop;
   }
 
@@ -3907,45 +3930,38 @@ export class App {
   }
 
   /**
-   * Mine the configured outgoing NIP-13 bits for public geohash chat/note events, then sign.
+   * Mine the configured outgoing NIP-13 bits for public events, then sign.
    * The nonce tag commits to the target and is included in the signed event id so other
    * clients' validated-difficulty filters see the full configured PoW.
    */
-  private async signGeohashChatEvent(template: ReturnType<typeof buildGeohashChatTemplate>): Promise<Event> {
+  private async signPublicEvent(
+    template: { kind: number; created_at: number; tags: string[][]; content: string },
+    failMessage: string,
+  ): Promise<Event> {
     if (!this.auth) throw new Error('No session');
     const powBits = this.settings.pow.publicMine;
     let tags = template.tags;
     if (powBits > 0) {
-      const handle = minePowTag(
-        {
-          pubkey: this.auth.pubkey,
-          created_at: template.created_at,
-          kind: template.kind,
-          tags: template.tags,
-          content: template.content,
-        },
-        powBits,
-      );
+      const handle = minePowTag({ pubkey: this.auth.pubkey, ...template }, powBits);
       let nonceTag: string[] | null = null;
       try {
         nonceTag = await handle.promise;
       } catch (err) {
         if (err instanceof MiningCancelledError) throw err;
-        throw new Error('Proof-of-work mining failed for the geohash message.');
+        throw new Error(failMessage);
       }
-      if (!nonceTag) throw new Error('Proof-of-work mining failed for the geohash message.');
+      if (!nonceTag) throw new Error(failMessage);
       tags = [...template.tags, nonceTag];
     }
-    return this.auth.signer.signEvent({
-      kind: template.kind,
-      created_at: template.created_at,
-      tags,
-      content: template.content,
-    });
+    return this.auth.signer.signEvent({ ...template, tags });
+  }
+
+  private async signGeohashChatEvent(template: ReturnType<typeof buildGeohashChatTemplate>): Promise<Event> {
+    return this.signPublicEvent(template, 'Proof-of-work mining failed for the geohash message.');
   }
 
   /** Send a kind-20000 message to any geohash without joining; logged to Home immediately. */
-  private async sendGeohashMessageTo(geohash: string, content: string): Promise<string | null> {
+  private async sendGeohashMessageTo(geohash: string, content: string, opts: { extraTags?: string[][] } = {}): Promise<string | null> {
     if (!this.auth || !this.pool) return 'No session.';
     const g = normalizeGeohash(geohash);
     if (!g) return 'Invalid geohash. Use 1-12 characters: 0123456789bcdefghjkmnpqrstuvwxyz.';
@@ -3963,6 +3979,7 @@ export class App {
           geohash: g,
           nickname: nickname === 'anon' ? '' : nickname,
           createdAt,
+          extraTags: opts.extraTags,
         }),
       );
     } catch {
@@ -3985,6 +4002,7 @@ export class App {
       const added = this.insertChatMessage(chat, msg);
       if (added) {
         this.recordGeoParticipant(chat, ownPubkey, msg.nickname, createdAt);
+        if (chat.loaded) this.scheduleChatReactionTargets(chat);
         if (chat.loading || chat.messages.size === 1) this.renderChatView(chat, { restore: false });
         else if (added.atEnd && !added.trimmed) this.appendChatRowLive(chat, msg);
         else this.rerenderChatPreserving(chat);
@@ -4062,6 +4080,7 @@ export class App {
     const added = this.insertChatMessage(chat, msg);
     if (added) {
       this.recordGeoParticipant(chat, ownPubkey, msg.nickname, createdAt);
+      if (chat.loaded) this.scheduleChatReactionTargets(chat);
       if (this.view === 'channel' && this.channelChat === chat) {
         if (chat.loading || chat.messages.size === 1) this.renderChatView(chat, { restore: false });
         else if (added.atEnd && !added.trimmed) this.appendChatRowLive(chat, msg);
@@ -4401,6 +4420,170 @@ export class App {
 
   // ───────────────────────────── reactions data ─────────────────────────────
 
+  private closeChatReactionTargetSubs(chat: ChannelChat): void {
+    if (chat.reactionTargetTimer !== undefined) {
+      window.clearTimeout(chat.reactionTargetTimer);
+      chat.reactionTargetTimer = undefined;
+    }
+    for (const sub of chat.reactionTargetSubs?.splice(0) ?? []) {
+      try {
+        sub.close();
+      } catch {
+        // ignore
+      }
+    }
+    chat.reactionTargetSubscribed?.clear();
+    chat.reactionTargetSubs = [];
+  }
+
+  private closeHomeReactionSubs(): void {
+    if (this.homeReactionTimer !== null) {
+      window.clearTimeout(this.homeReactionTimer);
+      this.homeReactionTimer = null;
+    }
+    for (const sub of this.homeReactionSubs.splice(0)) {
+      try {
+        sub.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.homeReactionSubscribed.clear();
+    this.homeReactionWanted.clear();
+    this.homeReactionFlushed = false;
+  }
+
+  private scheduleChatReactionTargets(chat: ChannelChat, immediate = false): void {
+    if (!this.pool || !this.auth || this.channelChat !== chat) return;
+    if (chat.reactionTargetTimer !== undefined) window.clearTimeout(chat.reactionTargetTimer);
+    if (immediate) {
+      chat.reactionTargetTimer = undefined;
+      this.ensureChatReactionTargets(chat);
+      return;
+    }
+    chat.reactionTargetTimer = window.setTimeout(() => {
+      chat.reactionTargetTimer = undefined;
+      this.ensureChatReactionTargets(chat);
+    }, 250);
+  }
+
+  private ensureChatReactionTargets(chat: ChannelChat): void {
+    if (!this.pool || !this.auth || this.channelChat !== chat) return;
+    const subs = (chat.reactionTargetSubs ??= []);
+    const subscribed = (chat.reactionTargetSubscribed ??= new Set());
+    const missing = [...chat.messages.keys()].filter((id) => !subscribed.has(id));
+    if (!missing.length) return;
+    const session = this.session;
+    for (let i = 0; i < missing.length; i += 100) {
+      const batch = missing.slice(i, i + 100);
+      for (const id of batch) subscribed.add(id);
+      const targets = new Set(batch);
+      subs.push(
+        this.pool.subscribe(
+          chat.relays,
+          [{ kinds: [KINDS.reaction], '#e': batch, since: nowSec() - 3 * 24 * 60 * 60 }],
+          {
+            onevent: (raw) => {
+              if (session !== this.session || !this.auth) return;
+              this.onGeoReactionEvent(raw, targets);
+            },
+          },
+        ),
+      );
+    }
+  }
+
+  private scheduleHomeReactionSubs(items: { geohash: string; msg: StoredChatMessage }[]): void {
+    if (!this.pool || !this.auth || this.view !== 'home') return;
+    for (const { geohash, msg } of items.slice(-100)) {
+      if (!this.homeReactionSubscribed.has(msg.id)) this.homeReactionWanted.set(msg.id, geohash);
+    }
+    if (!this.homeReactionWanted.size || this.homeReactionTimer !== null) return;
+    const delay = this.homeReactionFlushed && this.homeReactionWanted.size < 20 ? 1500 : 60;
+    this.homeReactionTimer = window.setTimeout(() => {
+      this.homeReactionTimer = null;
+      void this.flushHomeReactionSubs();
+    }, delay);
+  }
+
+  private async flushHomeReactionSubs(): Promise<void> {
+    if (!this.pool || !this.auth || this.view !== 'home') return;
+    const session = this.session;
+    const pool = this.pool;
+    const pending = [...this.homeReactionWanted.entries()].filter(([id]) => !this.homeReactionSubscribed.has(id)).slice(0, 100);
+    if (!pending.length) return;
+    await ensureGeoRelays();
+    if (session !== this.session || pool !== this.pool || !this.auth || this.view !== 'home') return;
+    for (const [id] of pending) {
+      this.homeReactionWanted.delete(id);
+      this.homeReactionSubscribed.add(id);
+    }
+    this.homeReactionFlushed = true;
+    const relays = new Set<string>(this.settings.relays);
+    for (const [, gh] of pending) for (const r of closestGeoRelays(gh, DEFAULTS.geoRelayCount)) relays.add(r);
+    const targets = new Set(pending.map(([id]) => id));
+    this.homeReactionSubs.push(
+      pool.subscribe(
+        [...relays],
+        [{ kinds: [KINDS.reaction], '#e': [...targets], since: nowSec() - 3 * 24 * 60 * 60 }],
+        {
+          onevent: (raw) => {
+            if (session !== this.session || !this.auth) return;
+            this.onGeoReactionEvent(raw, targets);
+          },
+        },
+      ),
+    );
+    if ([...this.homeReactionWanted.keys()].some((id) => !this.homeReactionSubscribed.has(id)) && this.homeReactionTimer === null) {
+      this.homeReactionTimer = window.setTimeout(() => {
+        this.homeReactionTimer = null;
+        void this.flushHomeReactionSubs();
+      }, 60);
+    }
+  }
+
+  private parseGeoReactionEvent(raw: unknown): { event: Event; content: string; eIds: string[] } | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const r = raw as Record<string, unknown>;
+    if (typeof r.pubkey === 'string' && this.blocked.has(r.pubkey)) return null;
+    if (r.kind !== KINDS.reaction) return null;
+    const event = validateEventShape(raw, { maxContentChars: 128, maxContentBytes: 128, checkFuture: false });
+    if (!event || event.kind !== KINDS.reaction) return null;
+    if (this.deletedPublicReactionIds.has(event.id)) return null;
+    const content = normalizeIncomingReactionContent(event.content);
+    if (!content) return null;
+    const eIds = event.tags.filter((t) => t[0] === 'e' && /^[0-9a-f]{64}$/.test(t[1] ?? '')).map((t) => t[1]!);
+    if (!eIds.length) return null;
+    return { event, content, eIds };
+  }
+
+  private onGeoReactionEvent(raw: unknown, knownTargets: Set<string>): void {
+    const parsed = this.parseGeoReactionEvent(raw);
+    if (!parsed) return;
+    for (let i = parsed.eIds.length - 1; i >= 0; i--) {
+      const id = parsed.eIds[i]!;
+      if (knownTargets.has(id)) {
+        this.storeGeoReaction(parsed.event, parsed.content, id);
+        return;
+      }
+    }
+  }
+
+  private storeGeoReaction(event: Event, content: string, targetId: string): void {
+    if (this.deletedPublicReactionIds.has(event.id)) return;
+    let info = this.geoReactions.get(targetId);
+    if (!info) {
+      info = this.emptyReactions();
+      this.geoReactions.set(targetId, info);
+    }
+    if (!this.addReactionToInfo(info, content, event.pubkey, event.id)) return;
+    if (this.geoReactions.size > 4000) {
+      const first = this.geoReactions.keys().next();
+      if (!first.done) this.geoReactions.delete(first.value);
+    }
+    this.updateReactionDom(targetId);
+  }
+
   private addReactionToInfo(reactions: PublicMessage['reactions'], content: string, pubkey: string, eventId: string): boolean {
     if (reactions.eventIds.has(eventId)) return false;
     let map = reactions.byContent.get(content);
@@ -4440,94 +4623,115 @@ export class App {
     const tagsOk = Array.isArray(r.tags) && r.tags.every((t) => Array.isArray(t) && t.every((v) => typeof v === 'string'));
     if (!tagsOk) return;
     const tags = r.tags as string[][];
-    if (!tags.some((t) => t.length >= 2 && t[0] === 'g' && t[1] === chat.geohash)) return;
-    const ev = validateEventShape(raw, { maxContentChars: 128, maxContentBytes: 128, checkFuture: false });
-    if (!ev) return;
+    const gMatch = tags.some((t) => t.length >= 2 && t[0] === 'g' && t[1] === chat.geohash);
     if (kind === KINDS.delete) {
-      const targets = tagValues(ev.tags, 'e');
-      for (const rid of targets) {
+      if (!gMatch) return;
+      const ev = validateEventShape(raw, { maxContentChars: 128, maxContentBytes: 128, checkFuture: false });
+      if (!ev || ev.kind !== KINDS.delete) return;
+      for (const rid of tagValues(ev.tags, 'e')) {
         if (this.deletedPublicReactionIds.has(rid)) continue;
         this.deletedPublicReactionIds.add(rid);
-        for (const [msgId, info] of chat.reactions) {
+        for (const [msgId, info] of [...this.geoReactions]) {
           const removed = this.removeReactionById(info, rid);
-          if (removed) this.updateReactionDom(msgId);
+          if (!removed) continue;
+          if (!info.byContent.size) this.geoReactions.delete(msgId);
+          this.updateReactionDom(msgId);
         }
       }
       return;
     }
-    const eTags = tagValues(ev.tags, 'e');
-    const targetId = eTags[eTags.length - 1] ?? '';
-    if (!/^[0-9a-f]{64}$/.test(targetId)) return;
-    const content = normalizeIncomingReactionContent(ev.content);
-    if (!content) return;
-    let info = chat.reactions.get(targetId);
-    if (!info) {
-      info = this.emptyReactions();
-      chat.reactions.set(targetId, info);
+    const parsed = this.parseGeoReactionEvent(raw);
+    if (!parsed) return;
+    const known = new Set(chat.messages.keys());
+    let targetId = '';
+    for (let i = parsed.eIds.length - 1; i >= 0; i--) {
+      if (known.has(parsed.eIds[i]!)) {
+        targetId = parsed.eIds[i]!;
+        break;
+      }
     }
-    if (!this.addReactionToInfo(info, content, ev.pubkey, ev.id)) return;
-    this.updateReactionDom(targetId);
+    if (!targetId && gMatch) targetId = parsed.eIds[parsed.eIds.length - 1]!;
+    if (!targetId) return;
+    this.storeGeoReaction(parsed.event, parsed.content, targetId);
   }
 
-  private async toggleChatReaction(msg: ChatMessage, rawContent: string): Promise<void> {
-    if (!this.auth || !this.pool || !this.channelChat) return;
-    const chat = this.channelChat;
+  private async toggleGeoReaction(target: { id: string; pubkey: string; geohash: string }, rawContent: string, scope: 'chat' | 'home'): Promise<void> {
+    if (!this.auth || !this.pool) return;
     const content = validateReactionContent(rawContent);
     if (!content) {
       this.showToast('Reaction must be 1-16 characters (max 64 bytes).', 'error');
       return;
     }
-    const pendingKey = `chat:${msg.id}:${content}`;
+    const pendingKey = `${scope}:${target.id}:${content}`;
     if (this.reactionPending.has(pendingKey)) return;
-    const signer = this.auth.signer;
     const own = this.auth.pubkey;
-    chat.ownPubkey = own;
-    let info = chat.reactions.get(msg.id);
+    const chat = this.channelChat?.geohash === target.geohash ? this.channelChat : null;
+    if (chat) chat.ownPubkey = own;
+    let info = this.geoReactions.get(target.id);
     if (!info) {
       info = this.emptyReactions();
-      chat.reactions.set(msg.id, info);
+      this.geoReactions.set(target.id, info);
     }
     const existingId = info.byContent.get(content)?.get(own);
     this.reactionPending.add(pendingKey);
     try {
+      const relays = chat ? chat.relays : await this.geoPublishRelays(target.geohash);
       if (existingId) {
         this.removeReactionById(info, existingId);
-        this.updateReactionDom(msg.id);
-        const del = await signer.signEvent({
-          kind: KINDS.delete,
-          created_at: nowSec(),
-          tags: [['e', existingId], ['k', String(KINDS.reaction)], ['g', chat.geohash], ['client', 'heaven']],
-          content: '',
-        });
-        void this.pool.publish(chat.relays, del).catch(() => undefined);
+        this.updateReactionDom(target.id);
+        const del = await this.signPublicEvent(
+          {
+            kind: KINDS.delete,
+            created_at: nowSec(),
+            tags: [['e', existingId], ['k', String(KINDS.reaction)], ['g', target.geohash], ['client', 'heaven']],
+            content: '',
+          },
+          'Proof-of-work mining failed for the reaction deletion.',
+        );
+        void this.pool.publish(relays, del).catch(() => undefined);
       } else {
-        const ev = await signer.signEvent({
-          kind: KINDS.reaction,
-          created_at: nowSec(),
-          tags: [
-            ['e', msg.id, '', msg.pubkey],
-            ['p', msg.pubkey],
-            ['k', String(KINDS.ephemeral)],
-            ['g', chat.geohash],
-            ['client', 'heaven'],
-          ],
-          content,
-        });
+        const hint = relays[0] ?? this.dmEventRelayHint();
+        const ev = await this.signPublicEvent(
+          {
+            kind: KINDS.reaction,
+            created_at: nowSec(),
+            tags: [
+              ['e', target.id, hint, target.pubkey],
+              ['p', target.pubkey, hint],
+              ['k', String(KINDS.ephemeral)],
+              ['g', target.geohash],
+              ['client', 'heaven'],
+            ],
+            content,
+          },
+          'Proof-of-work mining failed for the reaction.',
+        );
         this.addReactionToInfo(info, content, own, ev.id);
-        this.updateReactionDom(msg.id);
-        const results = await this.pool.publish(chat.relays, ev);
-        if (!results.some((r) => r.ok) && this.channelChat === chat) {
+        this.updateReactionDom(target.id);
+        const results = await this.pool.publish(relays, ev);
+        if (!results.some((r) => r.ok)) {
           this.removeReactionById(info, ev.id);
-          this.updateReactionDom(msg.id);
+          this.updateReactionDom(target.id);
           this.showToast('Could not publish reaction.', 'error');
         }
       }
     } catch {
-      if (this.channelChat === chat) this.showToast('Could not update reaction.', 'error');
+      this.showToast('Could not update reaction.', 'error');
     } finally {
       this.reactionPending.delete(pendingKey);
-      if (this.channelChat === chat) this.updateReactionDom(msg.id);
+      this.updateReactionDom(target.id);
     }
+  }
+
+  private async toggleChatReaction(msg: ChatMessage, rawContent: string): Promise<void> {
+    const chat = this.channelChat;
+    if (!chat) return;
+    await this.toggleGeoReaction({ id: msg.id, pubkey: msg.pubkey, geohash: chat.geohash }, rawContent, 'chat');
+  }
+
+  private async geoPublishRelays(geohash: string): Promise<string[]> {
+    await ensureGeoRelays();
+    return [...new Set([...closestGeoRelays(geohash, DEFAULTS.geoChannelRelays), ...this.settings.relays])];
   }
 
   private validatePublicReactionRaw(raw: unknown): { event: Event; targetId: string; content: string } | null {
@@ -4615,15 +4819,17 @@ export class App {
       const peer = row.dataset.peer ?? '';
       reactions = this.dm.convs.get(peer)?.messages.get(messageId)?.reactions;
     } else if (scope === 'chat') {
-      reactions = this.channelChat?.reactions.get(messageId);
-      ownKey = this.channelChat?.ownPubkey ?? '';
+      reactions = this.geoReactions.get(messageId);
+      ownKey = this.channelChat?.ownPubkey ?? ownKey;
+    } else if (scope === 'home') {
+      reactions = this.geoReactions.get(messageId);
     }
     if (!reactions) return;
     clearEl(target);
-    this.fillReactionsRow(target, reactions, messageId, scope === 'dm' ? 'dm' : scope === 'chat' ? 'chat' : 'public', ownKey);
+    this.fillReactionsRow(target, reactions, messageId, scope === 'dm' ? 'dm' : scope === 'chat' ? 'chat' : scope === 'home' ? 'home' : 'public', ownKey);
   }
 
-  private fillReactionsRow(row: HTMLElement, reactions: PublicMessage['reactions'], targetId: string, scope: 'public' | 'dm' | 'chat', ownKey = this.auth?.pubkey ?? ''): void {
+  private fillReactionsRow(row: HTMLElement, reactions: PublicMessage['reactions'], targetId: string, scope: 'public' | 'dm' | 'chat' | 'home', ownKey = this.auth?.pubkey ?? ''): void {
     row.hidden = false;
     for (const [content, map] of reactions.byContent) {
       if (!map.size || this.isWordFiltered(content)) continue;
@@ -5046,7 +5252,8 @@ export class App {
     body.append(reactions);
 
     if (!filtered) {
-      const attachments = extractMedia(msg.content, []);
+      const rawTags = (msg.rawEvent as { tags?: unknown } | undefined)?.tags;
+      const attachments = extractMedia(msg.content, Array.isArray(rawTags) ? (rawTags as string[][]) : []);
       const media = this.buildMediaSection(attachments, msg.id);
       if (media) body.append(media);
     }
@@ -6275,8 +6482,7 @@ export class App {
       ['k', String(KINDS.text)],
       ['client', 'heaven'],
     ];
-    if (!this.auth) throw new Error('No session');
-    return this.auth.signer.signEvent({ kind: KINDS.reaction, created_at: nowSec(), tags, content });
+    return this.signPublicEvent({ kind: KINDS.reaction, created_at: nowSec(), tags, content }, 'Proof-of-work mining failed for the reaction.');
   }
 
   private async togglePublicReaction(target: PublicMessage, content: string): Promise<void> {
@@ -6291,15 +6497,18 @@ export class App {
     try {
       const ownId = this.ownReactionId(target.reactions, content);
       if (ownId) {
-        const ev = await this.auth.signer.signEvent({
-          kind: KINDS.delete,
-          created_at: nowSec(),
-          tags: [
-            ['e', ownId],
-            ['k', String(KINDS.reaction)],
-          ],
-          content: '',
-        });
+        const ev = await this.signPublicEvent(
+          {
+            kind: KINDS.delete,
+            created_at: nowSec(),
+            tags: [
+              ['e', ownId],
+              ['k', String(KINDS.reaction)],
+            ],
+            content: '',
+          },
+          'Proof-of-work mining failed for the reaction deletion.',
+        );
         const res = await this.publishReliableAwait(ev, this.settings.relays, 2);
         if (!res.ok) {
           this.showToast(`Could not remove reaction: ${res.detail}`, 'error');
@@ -6397,7 +6606,7 @@ export class App {
     if (this.isBlocked(target)) return 'You blocked this user. Unblock to send.';
     return null;
   }
-  private async sendDmContent(peer: string, content: string, replyId?: string): Promise<string | null> {
+  private async sendDmContent(peer: string, content: string, replyId?: string, extraTags?: string[][]): Promise<string | null> {
     const auth = this.auth;
     if (!auth) return 'No session.';
     const block = this.dmSendBlockReason(peer);
@@ -6407,6 +6616,7 @@ export class App {
     const conv = this.ensureConversation(peer);
     const tags: string[][] = [['p', peer]];
     if (replyId) tags.push(['e', replyId]);
+    if (extraTags?.length) tags.push(...extraTags);
     tags.push(['client', 'heaven']);
     // Standard NIP-17 plaintext outbound for every peer (current Bitchat explicitly accepts
     // plaintext NIP-17 rumors and switches to standard replies). Never send embedded or legacy
@@ -8753,7 +8963,7 @@ export class App {
     this.refs?.imageFileInput.click();
   }
 
-  /** Re-encode, encrypt, upload to Blossom and send an image as an encrypted media marker. */
+  /** Re-encode, upload to Blossom and send a standard public image with NIP-92 imeta metadata. */
   private async sendImageFile(file: File): Promise<void> {
     if (this.imageUploading) return;
     const state = this.composerSendState();
@@ -8777,12 +8987,21 @@ export class App {
       const mod = await import('./nostr/mediaUpload');
       const processed = await mod.processImageFile(file);
       if (session !== this.session || this.auth !== auth) return;
-      this.showToast('Encrypting and uploading image...', 'info', 60_000);
-      const { marker } = await mod.encryptAndUploadImage(processed.bytes, processed.mime, processed.name);
+      this.showToast('Uploading image...', 'info', 60_000);
+      const uploaded = await mod.uploadPublicImage(processed);
       if (session !== this.session || this.auth !== auth) return;
+      const imeta = [
+        'imeta',
+        `url ${uploaded.url}`,
+        `m ${processed.mime}`,
+        `alt ${processed.name}`,
+        `dim ${processed.width}x${processed.height}`,
+        `size ${processed.bytes.length}`,
+        `x ${uploaded.sha256}`,
+      ];
       let error: string | null;
-      if (target.kind === 'channel') error = await this.sendGeohashMessageTo(target.geohash, marker);
-      else error = await this.sendDmContent(target.peer, marker);
+      if (target.kind === 'channel') error = await this.sendGeohashMessageTo(target.geohash, uploaded.url, { extraTags: [imeta] });
+      else error = await this.sendDmContent(target.peer, uploaded.url, undefined, [imeta]);
       if (error) this.showToast(error, 'error', 4600);
       else this.showToast('Image sent.', 'success', 2200);
     } catch (err) {
@@ -9433,6 +9652,12 @@ export class App {
       if (msg) void this.toggleDmReaction(msg, content);
       return;
     }
+    if (row.dataset.scope === 'home') {
+      const geohash = row.dataset.geohash ?? '';
+      const author = row.dataset.author ?? '';
+      if (geohash && author) void this.toggleGeoReaction({ id, pubkey: author, geohash }, content, 'home');
+      return;
+    }
     if (row.dataset.scope === 'chat') {
       const msg = this.channelChat?.messages.get(id);
       if (msg) void this.toggleChatReaction(msg, content);
@@ -9706,8 +9931,10 @@ export class App {
       this.notesFeeds.clear();
       this.notesScope = 'all';
       this.notesFeeds.set('all', this.newFeed('notes'));
+      this.closeHomeReactionSubs();
+      this.geoReactions.clear();
       this.channelChat = null;
-        this.geoHistory.clear();
+      this.geoHistory.clear();
       if (this.geoHistoryTimer !== null) { clearTimeout(this.geoHistoryTimer); this.geoHistoryTimer = null; }
       if (this.homeRefreshTimer !== null) { clearTimeout(this.homeRefreshTimer); this.homeRefreshTimer = null; }
       if (this.geoGlobalTimer !== null) { clearInterval(this.geoGlobalTimer); this.geoGlobalTimer = null; }
@@ -9764,8 +9991,18 @@ export class App {
   }
 
   private updateViewportVar(): void {
-    const h = window.visualViewport?.height ?? window.innerHeight;
-    document.documentElement.style.setProperty('--app-height', `${Math.round(h)}px`);
+    const h = Math.round(window.visualViewport?.height ?? window.innerHeight);
+    const changed = h !== this.appHeight;
+    // Keep bottom-pinned message views following the footer when the mobile keyboard opens/closes.
+    const scroller = changed ? this.scrollEl() : null;
+    const wasAtBottom = scroller ? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 60 : false;
+    this.appHeight = h;
+    document.documentElement.style.setProperty('--app-height', `${h}px`);
+    if (scroller && wasAtBottom && scroller.isConnected) {
+      requestAnimationFrame(() => {
+        if (scroller.isConnected && this.appHeight === h) scroller.scrollTop = scroller.scrollHeight;
+      });
+    }
   }
 }
 
