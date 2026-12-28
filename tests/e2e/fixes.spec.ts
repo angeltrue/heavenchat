@@ -8,6 +8,7 @@ import { connectionList, installFakeRelay, publishedEvents, publishedOn, pushEve
 import { bootFresh, dismissToast, enterInsert, joinChannel, openMessageMenu, openSettings, switchIdentity } from './helpers';
 import { decodeBitchatEmbedded, encodeBitchatEmbedded, parseBitchatMediaMarker, parseBitchatPacket } from '../../src/nostr/embedded';
 import { base64UrlToBytes } from '../../src/utils';
+import { validatedDifficulty } from '../../src/nostr/powCore';
 
 const suffix = (pk: string): string => pk.slice(-4);
 const PNG_1X1_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
@@ -776,6 +777,8 @@ test('Vim-style :send posts a message to a specific geohash from Home without jo
   await expect(page.locator('.home-msg')).toHaveCount(5);
   await expect(page.locator('.top-sub')).toHaveText('5 messages');
   const sent = (await publishedEvents(page)).find((e: any) => e.kind === 20000 && e.content === 'hello from home');
+  expect(validatedDifficulty(sent)).toBeGreaterThanOrEqual(12);
+  expect(sent.tags.find((t: string[]) => t[0] === 'nonce')?.[2]).toBe('12');
   expect(sent).toBeTruthy();
   expect(sent.tags).toEqual(expect.arrayContaining([['g', 'u4pruy'], ['client', 'heaven']]));
   expect(sent.tags.some((t: string[]) => t[0] === 't' && t[1] === 'teleport')).toBe(false);
@@ -808,7 +811,7 @@ test('Header and footer sizes are consistent across views and overlays', async (
   const baseFoot = await footerH();
   expect(base.headH).toBe(32);
   expect(baseFoot).toBeGreaterThan(0);
-  expect(await page.locator('.composer-hint').isVisible()).toBe(true);
+  await expect(page.locator('.composer-hint')).toHaveCount(0);
 
   await notesNav(page).click();
   await expect(page.locator('.top-title')).toHaveText('Notes');
@@ -962,7 +965,7 @@ test('Geohash references are clickable, old message stamps include dates, and ne
   // Privacy settings: hiding timestamps removes message times, day separators and DM list times, and persists.
   await openSettings(page, 'privacy');
   const privacyPanel = page.locator('.settings-panel');
-  await expect(privacyPanel).toContainText('Local privacy controls');
+  await expect(privacyPanel).toContainText('Hide timestamps');
   const hideTs = privacyPanel.locator('#hide-timestamps');
   await expect(hideTs).not.toBeChecked();
   await hideTs.check();

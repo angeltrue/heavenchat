@@ -73,18 +73,8 @@ test('touch flow: random boot, paste key, geohash chat sheet and hug, DMs, full-
   await helpMobile.locator('.overlay-close').tap();
   await expect(helpMobile).toHaveCount(0);
   await expect(page.locator('.mode-chip')).toContainText('NORMAL');
-  // The mode hint above the input wraps inside a fixed two-line height instead of clipping on phones.
-  const hintMetrics = await page.locator('.composer-hint').evaluate((el) => ({
-    whiteSpace: getComputedStyle(el).whiteSpace,
-    scrollW: el.scrollWidth,
-    clientW: el.clientWidth,
-    scrollH: el.scrollHeight,
-    clientH: el.clientHeight,
-  }));
-  expect(hintMetrics.whiteSpace).not.toBe('nowrap');
-  expect(hintMetrics.scrollW).toBeLessThanOrEqual(hintMetrics.clientW + 1);
-  expect(hintMetrics.scrollH).toBeLessThanOrEqual(hintMetrics.clientH + 1);
-  await expect(page.locator('.composer-hint')).toContainText('Esc leaves the channel');
+  // No mode-description line above the composer on any screen size.
+  await expect(page.locator('.composer-hint')).toHaveCount(0);
   // The message menu trigger stays on the text line at the row's right edge (touch target still 44px).
   const firstChatMore = page.locator('.chat-msg .msg-more').first();
   const moreBox = await firstChatMore.boundingBox();

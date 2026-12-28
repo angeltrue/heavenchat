@@ -997,22 +997,6 @@ svg,
   background: var(--bg);
 }
 
-.composer-hint {
-  height: 22px;
-  padding: 2px 1ch;
-  overflow: hidden;
-  border-bottom: 1px solid var(--line-soft);
-  color: var(--dim);
-  font-size: 11.5px;
-  line-height: 17px;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
-.composer-hint .hint-text::before {
-  content: "-- ";
-}
-
 .composer-reply {
   display: flex;
   align-items: center;
@@ -3919,25 +3903,6 @@ body:has(.help-panel)::after {
 
   .file-pick-row .btn {
     min-height: 44px;
-  }
-
-  .composer-hint {
-    /* Fixed two-line height so long mode hints wrap instead of clipping on narrow phones,
-       while every view/mode keeps the same footer height. */
-    height: 40px;
-    padding: 3px 1ch;
-    display: flex;
-    align-items: center;
-    font-size: 12px;
-    line-height: 16px;
-    white-space: normal;
-    overflow: hidden;
-    text-overflow: clip;
-  }
-
-  .composer-hint .hint-text {
-    display: block;
-    width: 100%;
   }
 
   .status-bar {

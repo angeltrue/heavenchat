@@ -194,7 +194,7 @@ test('terminal shell: Home hub, Notes browser, geohash chat rows, ASCII menu and
   // Footer Home returns to the all-messages feed; clicking the composer line never enters INSERT.
   await page.locator('.footer-nav .nav-btn[aria-label="Home"]').click();
   await expect(page.locator('.top-title')).toHaveText('Home');
-  await expect(page.locator('.composer-hint')).toContainText('Home is read-only');
+  await expect(page.locator('.composer-hint')).toHaveCount(0);
   await page.locator('#composer-input').click();
   await expect(page.locator('.mode-chip')).toContainText('NORMAL');
   await expect(page.locator('.composer-indicator')).toHaveText('>');

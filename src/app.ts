@@ -94,7 +94,7 @@ import {
   type ParsedGeohashChatEvent,
   type StoredChatMessage,
 } from './nostr/geohashChat';
-import { passesPowThreshold, MiningCancelledError } from './nostr/powCore';
+import { passesPowThreshold, minePowTag, MiningCancelledError } from './nostr/powCore';
 import {
   buildBitchatLegacyPeerWrap,
   buildRumor,
@@ -429,7 +429,6 @@ interface ShellRefs {
   composerInput: HTMLInputElement;
   composerSend: HTMLButtonElement;
   imageFileInput: HTMLInputElement;
-  composerHint: HTMLElement;
   acPopup: HTMLElement;
   modeChip: HTMLButtonElement;
   navHome: HTMLButtonElement;
@@ -1684,7 +1683,6 @@ export class App {
 
     const footer = createEl('footer', { class: 'footer', attrs: { 'aria-label': 'Composer and status' } });
     const composerDock = createEl('div', { class: 'composer-dock', attrs: { 'aria-label': 'Composer' } });
-    const composerHint = createEl('div', { class: 'composer-hint' });
     const composerReply = createEl('div', { class: 'composer-reply', hidden: true });
     const composerForm = createEl('form', { class: 'composer-form', attrs: { autocomplete: 'off' } });
     const composerIndicator = createEl('span', {
@@ -1738,7 +1736,7 @@ export class App {
     }) as HTMLInputElement;
     composerForm.append(composerIndicator, composerInput, composerCommand, composerAttach, composerSend, imageFileInput);
     const acPopup = createEl('div', { class: 'ac-popup', role: 'listbox', id: 'ac-popup', hidden: true, attrs: { 'aria-label': 'Suggestions' } });
-    composerDock.append(composerHint, composerReply, composerForm, acPopup);
+    composerDock.append(composerReply, composerForm, acPopup);
 
     const statusBar = createEl('div', { class: 'status-bar' });
     const modeChip = createEl('button', { class: 'mode-chip', type: 'button', title: 'Editor mode', onClick: () => this.onModeChipClick() });
@@ -1787,7 +1785,6 @@ export class App {
       composerInput,
       composerSend,
       imageFileInput,
-      composerHint,
       acPopup,
       modeChip,
       navHome,
@@ -1869,12 +1866,12 @@ export class App {
   }
 
   private composerSendState(): { ok: true } | { ok: false; reason: string } {
-    if (this.view === 'home') return { ok: false, reason: 'Home is read-only. Join a channel to chat.' };
+    if (this.view === 'home') return { ok: false, reason: 'Home is read-only · join a channel' };
     if (this.view === 'channel') {
       if (!this.channelChat?.geohash) return { ok: false, reason: 'Join a channel first.' };
       return { ok: true };
     }
-    if (this.view === 'notes') return { ok: false, reason: 'Notes is read-only. Open a channel to chat.' };
+    if (this.view === 'notes') return { ok: false, reason: 'Notes is read-only · open a channel' };
     if (this.view === 'dms') {
       if (!this.dm.activePeer) return { ok: false, reason: 'Open a conversation first.' };
       const reason = this.dmSendBlockReason(this.dm.activePeer);
@@ -1891,14 +1888,6 @@ export class App {
     if (this.view === 'channel' && this.channelChat) return `#${this.channelChat.geohash}`;
     if (this.view === 'dms' && this.dm.activePeer) return `@${this.displayName(this.dm.activePeer)}`;
     return '';
-  }
-
-  private composerHintText(sendState: { ok: true } | { ok: false; reason: string }): string {
-    if (this.mode === 'command') return 'COMMAND: Enter runs, Esc cancels, Up/Down recalls history.';
-    if (!sendState.ok) return sendState.reason;
-    if (this.mode === 'insert') return 'INSERT: Enter sends, Esc returns to NORMAL.';
-    if (this.view === 'channel') return 'NORMAL: press i or the mode button to type; Esc leaves the channel.';
-    return 'NORMAL: press i or the mode button to type.';
   }
 
   private renderComposerState(): void {
@@ -1934,9 +1923,6 @@ export class App {
     r.composerIndicator.setAttribute('aria-label', `Mode: ${modeLabel}`);
     r.composerIndicator.title = this.mode === 'normal' ? 'NORMAL: press i or the mode button to type.' : this.mode === 'insert' ? 'INSERT: Esc returns to NORMAL.' : 'COMMAND: Enter runs, Esc cancels.';
     r.composerDock.dataset.mode = this.mode;
-    clearEl(r.composerHint);
-    r.composerHint.hidden = false;
-    r.composerHint.append(createEl('span', { class: 'hint-text', text: this.composerHintText(sendState) }));
     this.renderReplyPreview();
     this.updateModeChip();
     if (this.ac) this.renderAutocomplete();
@@ -3864,6 +3850,44 @@ export class App {
     return box;
   }
 
+  /**
+   * Mine the configured outgoing NIP-13 bits for public geohash chat/note events, then sign.
+   * The nonce tag commits to the target and is included in the signed event id so other
+   * clients' validated-difficulty filters see the full configured PoW.
+   */
+  private async signGeohashChatEvent(template: ReturnType<typeof buildGeohashChatTemplate>): Promise<Event> {
+    if (!this.auth) throw new Error('No session');
+    const powBits = this.settings.pow.publicMine;
+    let tags = template.tags;
+    if (powBits > 0) {
+      const handle = minePowTag(
+        {
+          pubkey: this.auth.pubkey,
+          created_at: template.created_at,
+          kind: template.kind,
+          tags: template.tags,
+          content: template.content,
+        },
+        powBits,
+      );
+      let nonceTag: string[] | null = null;
+      try {
+        nonceTag = await handle.promise;
+      } catch (err) {
+        if (err instanceof MiningCancelledError) throw err;
+        throw new Error('Proof-of-work mining failed for the geohash message.');
+      }
+      if (!nonceTag) throw new Error('Proof-of-work mining failed for the geohash message.');
+      tags = [...template.tags, nonceTag];
+    }
+    return this.auth.signer.signEvent({
+      kind: template.kind,
+      created_at: template.created_at,
+      tags,
+      content: template.content,
+    });
+  }
+
   /** Send a kind-20000 message to any geohash without joining; logged to Home immediately. */
   private async sendGeohashMessageTo(geohash: string, content: string): Promise<string | null> {
     if (!this.auth || !this.pool) return 'No session.';
@@ -3872,13 +3896,12 @@ export class App {
     const text = content.trim();
     if (!text) return 'Write a message first.';
     if (Array.from(text).length > 16_000 || utf8Len(text) > 64_000) return 'Message is too long (max 16,000 characters).';
-    const signer = this.auth.signer;
     const ownPubkey = this.auth.pubkey;
     const nickname = this.ownBaseName();
     const createdAt = nowSec();
     let event: Event;
     try {
-      event = await signer.signEvent(
+      event = await this.signGeohashChatEvent(
         buildGeohashChatTemplate({
           content: text,
           geohash: g,
@@ -3887,7 +3910,7 @@ export class App {
         }),
       );
     } catch {
-      return 'Could not sign the geohash message.';
+      return 'Could not mine and sign the geohash message.';
     }
     const msg: ChatMessage = {
       id: event.id,
@@ -3945,7 +3968,6 @@ export class App {
     const text = content.trim();
     if (!text) return 'Write a message first.';
     if (!chat.relays.length) return 'No geohash relays are available for this channel.';
-    const signer = this.auth.signer;
     const ownPubkey = this.auth.pubkey;
     chat.ownPubkey = ownPubkey;
     const nickname = this.ownBaseName();
@@ -3959,7 +3981,7 @@ export class App {
     const createdAt = nowSec();
     let event: Event;
     try {
-      event = await signer.signEvent(
+      event = await this.signGeohashChatEvent(
         buildGeohashChatTemplate({
           content: wireText,
           geohash: chat.geohash,
@@ -3968,7 +3990,7 @@ export class App {
         }),
       );
     } catch {
-      return 'Could not sign the geohash message.';
+      return 'Could not mine and sign the geohash message.';
     }
     chat.seenRaw.add(event.id);
     const msg: ChatMessage = {
@@ -6274,7 +6296,6 @@ export class App {
     if (this.isBlocked(target)) return 'You blocked this user. Unblock to send.';
     return null;
   }
-
   private async sendDmContent(peer: string, content: string, replyId?: string): Promise<string | null> {
     const auth = this.auth;
     if (!auth) return 'No session.';
@@ -7031,7 +7052,8 @@ export class App {
     const panel = createEl('section', { class: `overlay-panel ${panelClass}`, role: 'dialog', attrs: { 'aria-modal': 'true', 'aria-label': title, tabindex: '-1' } });
     const header = createEl('header', { class: 'overlay-head' });
     const titles = createEl('div', { class: 'overlay-titles' });
-    titles.append(createEl('h2', { class: 'overlay-title', text: title }), createEl('p', { class: 'overlay-sub', text: sub }));
+    titles.append(createEl('h2', { class: 'overlay-title', text: title }));
+    if (sub) titles.append(createEl('p', { class: 'overlay-sub', text: sub }));
     const close = createEl('button', { class: 'icon-btn overlay-close', type: 'button', text: 'x', title: 'Close (Esc)', attrs: { 'aria-label': 'Close (Esc)' } });
     close.addEventListener('click', () => this.closeOverlay());
     header.append(titles, close);
@@ -7142,9 +7164,9 @@ export class App {
     const { body, header } = this.overlayShell('Users', `#${geohash} · ${active} active · ${people.length} known`, 'users-panel');
     const wrap = createEl('div', { class: 'settings-section users-section' });
     if (!people.length) {
-      wrap.append(createEl('h3', { text: `#${geohash}` }), createEl('p', { class: 'settings-note', text: 'No users seen in this geohash yet.' }));
+      wrap.append(createEl('h3', { text: `#${geohash}` }), createEl('p', { class: 'settings-note', text: 'No users yet.' }));
     } else {
-      wrap.append(createEl('h3', { text: `#${geohash}` }), createEl('p', { class: 'settings-note', text: 'Known participants, most recently active first.' }));
+      wrap.append(createEl('h3', { text: `#${geohash}` }));
       const list = createEl('div', { class: 'setting-list user-list' });
       for (const p of people) {
         if (this.blocked.has(p.pubkey)) continue;
@@ -7165,11 +7187,11 @@ export class App {
   }
 
   private renderConfirmOverlay(): void {
-    const { body, header } = this.overlayShell('Panic wipe', 'Clear all keys, messages, settings and local data?', 'confirm-panel');
+    const { body, header } = this.overlayShell('Panic wipe', '', 'confirm-panel');
     const box = createEl('div', { class: 'confirm-box' });
     box.append(
       createEl('p', { class: 'confirm-line', text: '! This cannot be undone.' }),
-      createEl('p', { class: 'confirm-sub', text: 'Keys, decrypted messages, drafts, settings, word filter and block list will be removed. A new random identity starts after reload.' }),
+      createEl('p', { class: 'confirm-sub', text: 'Wipes keys, messages, drafts and settings.' }),
     );
     const actions = createEl('div', { class: 'confirm-actions' });
     actions.append(
@@ -7216,12 +7238,6 @@ export class App {
       onClick: () => picInput.click(),
     });
     const picRow = createEl('div', { class: 'file-pick-row' }, picPick, picName);
-    const picHelp = createEl('p', {
-      class: 'field-help',
-      text: profile?.picture
-        ? 'Current picture is set and loads only when clicked. Pick a new JPEG, PNG, or WebP file to replace it; it is resized, metadata-stripped and uploaded before publishing.'
-        : 'Pick a JPEG, PNG, or WebP file; it is resized, metadata-stripped and uploaded before publishing. Pictures load only when clicked.',
-    });
     picInput.addEventListener('change', () => {
       const file = picInput.files?.[0];
       if (!file) {
@@ -7274,13 +7290,11 @@ export class App {
       })();
     });
     form.append(
-      createEl('p', { class: 'settings-note', text: 'Shown as username#xxxx in chat and published in your kind-0 profile. Picture files are resized and metadata-stripped before upload.' }),
       label,
       input,
       picLabel,
       picRow,
       picInput,
-      picHelp,
       save,
       msgSlot,
     );
@@ -7293,7 +7307,7 @@ export class App {
     const own = pubkey === this.auth?.pubkey;
     const nameRaw = this.rawDisplayName(pubkey);
     const name = this.displayName(pubkey);
-    const { panel, body, header } = this.overlayShell('Profile', `${shortNpub(this.npubFor(pubkey))}${profile ? ' · metadata from relays, unverified' : ''}`, 'profile-panel');
+    const { panel, body, header } = this.overlayShell('Profile', `${shortNpub(this.npubFor(pubkey))}${profile ? ' · unverified' : ''}`, 'profile-panel');
 
     // Make the header avatar/profile actions compact on mobile via close button.
     const banner = createEl('div', { class: 'profile-banner' });
@@ -7405,7 +7419,7 @@ export class App {
       body.append(details);
     } else if (!profile) {
       const missing = createEl('div', { class: 'profile-missing', role: 'status' });
-      missing.append(icon('info', 18), createEl('h4', { text: 'No profile metadata' }), createEl('p', { text: ov.profileError ?? 'No kind-0 profile found on your relays.' }));
+      missing.append(icon('info', 18), createEl('h4', { text: 'No profile' }), createEl('p', { text: ov.profileError ?? 'No kind-0 event found.' }));
       const retry = button('retry', {
         class: 'btn primary',
         icon: icon('retry', 15),
@@ -7469,7 +7483,7 @@ export class App {
         const hidden = this.isWordFiltered(ln);
         details.append(row(profile.lud16 ? 'Lightning address' : 'LNURL', ln, { copy: hidden ? undefined : ln, mono: true, hidden }));
       }
-      details.append(createEl('p', { class: 'profile-meta', text: `Kind-0 metadata, unverified; updated ${formatFullTime(profile.created_at)}` }));
+      details.append(createEl('p', { class: 'profile-meta', text: `kind-0 · unverified · ${formatFullTime(profile.created_at)}` }));
       const retry = button('refresh', {
         class: 'btn tiny ghost profile-refresh',
         icon: icon('retry', 13),
@@ -7487,7 +7501,7 @@ export class App {
   }
 
   private renderHelpOverlay(): void {
-    const { body, header } = this.overlayShell('Help', 'keys / commands / about', 'help-panel');
+    const { body, header } = this.overlayShell('Help', '', 'help-panel');
     const hc = this.helpContent;
     if (!hc) return;
     const hero = createEl('section', { class: 'help-hero' });
@@ -7519,7 +7533,7 @@ export class App {
     grid.append(keySection('NORMAL', hc.NORMAL_KEYS), keySection('INSERT', hc.INSERT_KEYS), keySection('GLOBAL', hc.GLOBAL_KEYS));
 
     const menuSec = createEl('section', { class: 'help-section' });
-    menuSec.append(createEl('h3', { text: 'Message menu' }), createEl('p', { class: 'help-lead', text: 'On notes, channel and DM messages: click ..., click the message, or right-click.' }));
+    menuSec.append(createEl('h3', { text: 'Message menu' }));
     const mdl = createEl('dl', { class: 'key-list' });
     for (const m of hc.MENU_DESCRIPTIONS) mdl.append(createEl('dt', {}, createEl('kbd', { text: m.keys })), createEl('dd', { text: m.action }));
     menuSec.append(mdl);
@@ -7528,12 +7542,12 @@ export class App {
     const cmdSec = createEl('section', { class: 'help-section help-wide' });
     const cmdFold = createEl('details', { class: 'help-fold' }) as HTMLDetailsElement;
     cmdFold.append(createEl('summary', { class: 'help-fold-summary', text: `commands (${COMMANDS.length})` }));
-    cmdFold.append(createEl('p', { class: 'help-lead', text: 'Press : in NORMAL or tap [ : ]. Commands never use /.' }));
+    cmdFold.append(createEl('p', { class: 'help-lead', text: 'Press : or tap [ : ] · / is literal' }));
     const cmdList = createEl('div', { class: 'cmd-list' });
     for (const c of COMMANDS) {
       const row = createEl('div', { class: 'cmd-row' });
       const name = createEl('code', { class: 'cmd-name', text: `:${c.name}${c.args ? ` ${c.args}` : ''}` });
-      const desc = createEl('span', { class: 'cmd-desc', text: c.description + (c.aliases?.length ? ` (alias ${c.aliases.map((a) => `:${a}`).join(', ')})` : '') });
+      const desc = createEl('span', { class: 'cmd-desc', text: c.description + (c.aliases?.length ? ` (${c.aliases.map((a) => `:${a}`).join(', ')})` : '') });
       row.append(name, desc);
       cmdList.append(row);
     }
@@ -7569,7 +7583,7 @@ export class App {
       { id: 'privacy', label: 'privacy' },
     ];
     const activeTab = ov.settingsTab && tabNames.some((t) => t.id === ov.settingsTab) ? ov.settingsTab : 'account';
-    const { body, panel, header } = this.overlayShell('Settings', tabNames.map((t) => t.label).join(' / '), 'settings-panel');
+    const { body, panel, header } = this.overlayShell('Settings', '', 'settings-panel');
     const tabs = createEl('div', { class: 'settings-tabs', role: 'tablist', attrs: { 'aria-label': 'Settings sections' } });
     for (const t of tabNames) {
       const b = createEl('button', {
@@ -7745,10 +7759,7 @@ export class App {
     if (!auth) return wrap;
     const profile = this.profiles.get(auth.pubkey);
     const name = this.displayName(auth.pubkey);
-    wrap.append(
-      createEl('h3', { text: 'Account' }),
-      createEl('p', { class: 'settings-lead', text: 'One username for geohash chat and your kind-0 profile. The generated key is remembered in this browser; save or replace it under keys & backup.' }),
-    );
+    wrap.append(createEl('h3', { text: 'Account' }));
 
     // ── consolidated username ──
     const userForm = createEl('form', { class: 'settings-form username-form', attrs: { autocomplete: 'off' } });
@@ -7779,7 +7790,6 @@ export class App {
     });
     userForm.append(
       createEl('h4', { text: 'Username' }),
-      createEl('p', { class: 'settings-note', text: 'Shown with a #xxxx suffix in chat and published as both name and display_name in your kind-0 profile.' }),
       userLabel,
       userInput,
       userSave,
@@ -7796,7 +7806,7 @@ export class App {
     );
     current.append(button('copy npub', { class: 'btn tiny ghost', onClick: () => void this.copyToClipboard(auth.npub, 'npub copied.') }));
     if (!profile?.eventId) {
-      current.append(createEl('p', { class: 'settings-note', text: auth.signer.kind === 'nip07' || auth.signer.kind === 'nip46' ? 'No profile found. Your username stays local until published.' : 'Your username is local until relays accept the profile.' }));
+      current.append(createEl('p', { class: 'settings-note', text: 'not published' }));
     }
     wrap.append(createEl('h4', { text: 'Identity' }), current);
 
@@ -7806,7 +7816,6 @@ export class App {
       backup.append(createEl('h4', { text: 'Secret key' }));
       if (!this.identityUi.revealNsec) {
         backup.append(
-          createEl('p', { class: 'settings-note', text: 'Save this key to keep the identity. Anyone with the nsec controls it; heaven cannot recover it. Reloading or wiping discards it.' }),
           button('reveal secret key', {
             class: 'btn',
             icon: icon('key', 14),
@@ -7824,7 +7833,7 @@ export class App {
           nsec = '';
         }
         const warning = createEl('div', { class: 'key-warning', role: 'note' });
-        warning.append(createEl('span', { class: 'glyph', text: '!', attrs: { 'aria-hidden': 'true' } }), createEl('span', { text: 'Anyone with this nsec controls this account. heaven cannot recover it.' }));
+        warning.append(createEl('span', { class: 'glyph', text: '!', attrs: { 'aria-hidden': 'true' } }), createEl('span', { text: 'Anyone with this key controls this account. heaven cannot recover it.' }));
         const code = createEl('code', { class: 'key-code', text: nsec || 'key unavailable' });
         const actions = createEl('div', { class: 'form-actions' });
         actions.append(
@@ -7844,10 +7853,7 @@ export class App {
 
     // ── paste an existing secret key ──
     const switchForm = createEl('form', { class: 'settings-form identity-form', attrs: { autocomplete: 'off' } });
-    switchForm.append(
-      createEl('h4', { text: 'Import an existing key' }),
-      createEl('p', { class: 'settings-note', text: 'Paste an nsec or 64-character hex key. Switching clears the current session and keeps local settings.' }),
-    );
+    switchForm.append(createEl('h4', { text: 'Import an existing key' }));
     const keyLabel = createEl('label', { class: 'field-label', text: 'Secret key', attrs: { for: 'identity-key-input' } });
     const keyWrap = createEl('div', { class: 'input-wrap' });
     const keyInputEl = createEl('input', {
@@ -7904,11 +7910,11 @@ export class App {
         },
       }),
     );
-    wrap.append(this.settingsFold('keys', 'keys & backup', keysBody, canExportSecret(auth.signer) ? 'secret key / import / new key' : 'import / new key'));
+    wrap.append(this.settingsFold('keys', 'keys & backup', keysBody));
 
     // ── remote signer (NIP-46) ──
     const remote = createEl('div', { class: 'identity-remote' });
-    remote.append(createEl('h4', { text: 'Remote signer (NIP-46)' }), createEl('p', { class: 'settings-note', text: 'Connect a NIP-46 signer. Requests signing for kinds 0, 1, 5, 7, 13, 20000, 10050, 22242 and NIP-44 encrypt/decrypt. Geohash chat signs kind 20000 with the connected identity so chat and profile keys match.' }));
+    remote.append(createEl('h4', { text: 'Remote signer (NIP-46)' }));
     const modeRow = createEl('div', { class: 'segmented', role: 'tablist', attrs: { 'aria-label': 'Remote signer mode' } });
     for (const m of [
       { id: 'bunker' as const, label: 'bunker token' },
@@ -7961,7 +7967,6 @@ export class App {
       );
     } else if (!this.identityUi.connectUri) {
       remote.append(
-        createEl('p', { class: 'settings-note', text: 'Create a one-time nostrconnect:// request and paste it into your signer.' }),
         button('create request', { class: 'btn primary', disabled: this.identityUi.busy, onClick: () => void this.startNostrConnect() }),
       );
     } else {
@@ -7990,22 +7995,21 @@ export class App {
         remote.append(waiting);
       }
     }
-    wrap.append(this.settingsFold('remote', 'remote signer (NIP-46)', remote, this.identityUi.busy ? 'busy' : 'bunker / connect'));
+    wrap.append(this.settingsFold('remote', 'remote signer (NIP-46)', remote, this.identityUi.busy ? 'busy' : ''));
 
     // ── browser extension (NIP-07) ──
     const ext = createEl('div', { class: 'identity-extension' });
     ext.append(createEl('h4', { text: 'Browser extension (NIP-07)' }));
     if (!this.identityUi.extensionAvailable) {
-      ext.append(createEl('p', { class: 'settings-note', text: 'No NIP-07 extension detected. Install one, reload, then connect.' }));
+      ext.append(createEl('p', { class: 'settings-note', text: 'No NIP-07 extension detected.' }));
     } else {
       if (!this.identityUi.extensionHas44) {
         const warn = createEl('div', { class: 'login-notice warn' });
-        warn.append(createEl('span', { class: 'glyph', text: '!', attrs: { 'aria-hidden': 'true' } }), createEl('span', { text: 'This extension has no NIP-44 support. DMs stay disabled.' }));
+        warn.append(createEl('span', { class: 'glyph', text: '!', attrs: { 'aria-hidden': 'true' } }), createEl('span', { text: 'No NIP-44 support. DMs disabled.' }));
         ext.append(warn);
       }
       ext.append(
-        createEl('p', { class: 'settings-note', text: 'Connect a NIP-07 extension. Keys stay inside the extension; geohash chat uses one consistent local session identity across channels.' }),
-        button(this.identityUi.busy ? 'waiting for extension...' : 'connect extension', {
+        button(this.identityUi.busy ? 'waiting...' : 'connect extension', {
           class: 'btn primary',
           disabled: this.identityUi.busy,
           onClick: () => {
@@ -8020,10 +8024,10 @@ export class App {
 
   private renderFilterSettings(): HTMLElement {
     const wrap = createEl('div', { class: 'settings-section filters-section' });
-    wrap.append(createEl('h3', { text: 'Filters' }), createEl('p', { class: 'settings-lead', text: 'Local word and user filters, plus outgoing and incoming proof-of-work thresholds.' }));
+    wrap.append(createEl('h3', { text: 'Filters' }));
 
     const words = createEl('div', { class: 'word-filter-block' });
-    words.append(createEl('h4', { text: 'Word filter' }), createEl('p', { class: 'settings-note', text: 'One term per line. Matching messages and usernames are hidden until revealed. Stored locally.' }));
+    words.append(createEl('h4', { text: 'Word filter' }));
     const ta = createEl('textarea', { class: 'text-input textarea words-input', attrs: { rows: 5, 'aria-label': 'Word filter terms, one per line', spellcheck: 'false', placeholder: 'one term per line' } }) as HTMLTextAreaElement;
     ta.value = this.wordFilter.join('\n');
     const msgSlot = createEl('div', { class: 'form-msg-slot', role: 'status' });
@@ -8075,12 +8079,10 @@ export class App {
     });
     actions.append(save, clear);
     words.append(ta, actions, msgSlot);
-    words.append(createEl('p', { class: 'settings-note', text: `Limits: ${DEFAULTS.maxWordTerms} terms, ${DEFAULTS.maxWordTermLength} characters each, ${Math.round(DEFAULTS.maxWordBytes / 1000)} KB total.` }));
     wrap.append(this.settingsFold('words', 'word filter', words, `${this.wordFilter.length} term${this.wordFilter.length === 1 ? '' : 's'}`));
 
     const blockedBlock = createEl('div', { class: 'blocked-block' });
     wrap.append(this.settingsFold('blocked', 'blocked users', blockedBlock, `${this.blocked.size} blocked`));
-    blockedBlock.append(createEl('h4', { text: 'Blocked users' }));
     const list = createEl('div', { class: 'setting-list blocked-list' });
     if (!this.blocked.size) {
       list.append(createEl('div', { class: 'setting-empty', text: 'No blocked users.' }));
@@ -8105,12 +8107,12 @@ export class App {
 
     // ── proof of work (outgoing + restored incoming filters) ──
     const powBlock = createEl('div', { class: 'pow-block' });
-    powBlock.append(createEl('h4', { text: 'Proof of work' }), createEl('p', { class: 'settings-note', text: 'Outgoing bits are mined in a worker for public notes and DM wraps. Incoming minimums hide events whose validated NIP-13 difficulty is lower; 0 accepts everything (recommended for geohash chat).' }));
+    powBlock.append(createEl('h4', { text: 'Proof of work' }));
     const powForm = createEl('form', { class: 'settings-form pow-form', attrs: { novalidate: 'true' } });
-    const mkPowRow = (id: string, label: string, help: string, value: number, aria: string): { row: HTMLElement; input: HTMLInputElement } => {
+    const mkPowRow = (id: string, label: string, value: number, aria: string): { row: HTMLElement; input: HTMLInputElement } => {
       const row = createEl('div', { class: 'pow-row' });
       const info = createEl('div', { class: 'pow-info' });
-      info.append(createEl('label', { class: 'field-label', text: label, attrs: { for: id } }), createEl('p', { class: 'field-help', text: help }));
+      info.append(createEl('label', { class: 'field-label', text: label, attrs: { for: id } }));
       const input = createEl('input', {
         class: 'text-input pow-input',
         id,
@@ -8121,9 +8123,9 @@ export class App {
       row.append(info, createEl('div', { class: 'pow-input-wrap' }, input, createEl('span', { class: 'pow-unit', text: 'bits' })));
       return { row, input };
     };
-    const outgoing = mkPowRow('pow-bits', 'outgoing bits', '0 to 32. Default 12. Each extra bit doubles mining time.', this.settings.pow.publicMine, 'Outgoing proof of work bits');
-    const incomingPublic = mkPowRow('pow-public-min', 'incoming messages min bits', '0 = accept all. Applies to incoming geohash notes and geohash chat messages.', this.settings.pow.publicMin, 'Incoming public message minimum proof of work bits');
-    const incomingDm = mkPowRow('pow-dm-min', 'incoming DM min bits', '0 = accept all. Applies to incoming NIP-17 gift wraps.', this.settings.pow.dmMin, 'Incoming DM minimum proof of work bits');
+    const outgoing = mkPowRow('pow-bits', 'outgoing', this.settings.pow.publicMine, 'Outgoing proof of work bits');
+    const incomingPublic = mkPowRow('pow-public-min', 'incoming messages', this.settings.pow.publicMin, 'Incoming public message minimum proof of work bits');
+    const incomingDm = mkPowRow('pow-dm-min', 'incoming DMs', this.settings.pow.dmMin, 'Incoming DM minimum proof of work bits');
     const powMsg = createEl('div', { class: 'form-msg-slot', role: 'status' });
     const powSave = button('save pow', { class: 'btn primary', type: 'submit' });
     powForm.addEventListener('submit', (ev) => {
@@ -8148,7 +8150,7 @@ export class App {
 
   private renderAppearanceSettings(): HTMLElement {
     const wrap = createEl('div', { class: 'settings-section appearance-section' });
-    wrap.append(createEl('h3', { text: 'Appearance' }), createEl('p', { class: 'settings-lead', text: 'Every scheme is monochrome: one hue in 24 shades used for every colour on screen.' }));
+    wrap.append(createEl('h3', { text: 'Appearance' }));
     wrap.append(createEl('h4', { text: 'Colour scheme' }));
     const group = createEl('div', { class: 'theme-list', role: 'radiogroup', attrs: { 'aria-label': 'Colour scheme' } });
     for (const theme of THEMES) {
@@ -8171,7 +8173,6 @@ export class App {
       group.append(b);
     }
     wrap.append(group);
-    wrap.append(createEl('h4', { text: 'Effects' }));
     const row = createEl('label', { class: 'check-row setting-toggle', attrs: { for: 'visual-effects' } });
     const cb = createEl('input', { id: 'visual-effects', type: 'checkbox' }) as HTMLInputElement;
     cb.checked = this.settings.crtEffects;
@@ -8181,7 +8182,7 @@ export class App {
       this.persistSettings();
     });
     const txt = createEl('span', { class: 'check-text' });
-    txt.append(createEl('span', { class: 'check-title', text: 'Scanlines and glow' }), createEl('span', { class: 'check-desc', text: 'Static overlay and text glow on accents. No animation.' }));
+    txt.append(createEl('span', { class: 'check-title', text: 'Scanlines and glow' }));
     row.append(cb, txt);
     wrap.append(row);
     return wrap;
@@ -8189,11 +8190,7 @@ export class App {
 
   private renderPrivacySettings(): HTMLElement {
     const wrap = createEl('div', { class: 'settings-section privacy-section' });
-    wrap.append(
-      createEl('h3', { text: 'Privacy' }),
-      createEl('p', { class: 'settings-lead', text: 'Local privacy controls. Stored in this browser only; messages and profiles on relays are unchanged.' }),
-    );
-    wrap.append(createEl('h4', { text: 'Timestamps' }));
+    wrap.append(createEl('h3', { text: 'Privacy' }));
     const row = createEl('label', { class: 'check-row setting-toggle', attrs: { for: 'hide-timestamps' } });
     const cb = createEl('input', { id: 'hide-timestamps', type: 'checkbox' }) as HTMLInputElement;
     cb.checked = this.settings.hideTimestamps;
@@ -8203,15 +8200,9 @@ export class App {
       this.persistSettings();
     });
     const txt = createEl('span', { class: 'check-text' });
-    txt.append(
-      createEl('span', { class: 'check-title', text: 'Hide timestamps' }),
-      createEl('span', { class: 'check-desc', text: 'Hide message times, DM list times and day separators in Home, chat, Notes and DMs.' }),
-    );
+    txt.append(createEl('span', { class: 'check-title', text: 'Hide timestamps' }));
     row.append(cb, txt);
-    wrap.append(
-      row,
-      createEl('p', { class: 'settings-note', text: 'Only affects what this client displays; event created_at times still travel in Nostr events.' }),
-    );
+    wrap.append(row);
     return wrap;
   }
 
