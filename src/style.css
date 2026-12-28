@@ -4230,6 +4230,10 @@ body:has(.help-panel)::after {
     min-width: 0;
   }
 
+  .check-row {
+    align-items: center;
+  }
+
   .check-row input[type="checkbox"] {
     min-width: 44px;
     min-height: 44px;
@@ -4487,8 +4491,14 @@ body:has(.help-panel)::after {
   }
 
   .relay-pill {
-    min-width: 44px;
-    justify-content: center;
+    display: none;
+  }
+
+  .status-bar {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "mode"
+      "nav";
   }
 
   .settings-content {

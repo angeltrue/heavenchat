@@ -30,6 +30,16 @@ test('touch flow: random boot, paste key, geohash chat sheet and hug, DMs, full-
   expect(ungatedHover).toEqual([]);
   expect(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('-webkit-tap-highlight-color'))).toBe('rgba(0, 0, 0, 0)');
   expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+  // On phones the relay pill is hidden (its label does not fit), so the mode switcher spans the full status row.
+  const mobileStatus = await page.evaluate(() => {
+    const chip = document.querySelector<HTMLElement>('.mode-chip')!.getBoundingClientRect();
+    const bar = document.querySelector<HTMLElement>('.status-bar')!.getBoundingClientRect();
+    const relay = document.querySelector<HTMLElement>('.relay-pill')!;
+    return { chipLeft: chip.left, chipRight: chip.right, barLeft: bar.left, barRight: bar.right, relayDisplay: getComputedStyle(relay).display };
+  });
+  expect(mobileStatus.relayDisplay).toBe('none');
+  expect(Math.abs(mobileStatus.chipLeft - mobileStatus.barLeft)).toBeLessThanOrEqual(1);
+  expect(Math.abs(mobileStatus.chipRight - mobileStatus.barRight)).toBeLessThanOrEqual(1);
   // Home rows have no ... trigger, so they keep compact padding instead of a 44px right gutter.
   expect(await page.locator('.home-msg').first().evaluate((el) => parseFloat(getComputedStyle(el).paddingRight))).toBeLessThanOrEqual(20);
   const homeLineMetrics = await page.locator('.home-msg').first().evaluate((el) => {
@@ -220,16 +230,24 @@ test('touch flow: random boot, paste key, geohash chat sheet and hug, DMs, full-
   const appearanceLayout = await settings.evaluate((root) => {
     const option = root.querySelector('.theme-option')!;
     const themeName = option.querySelector('.theme-name')!.getBoundingClientRect();
-    const checkTitle = root.querySelector('.setting-toggle .check-title')!.getBoundingClientRect();
+    const toggle = root.querySelector('.setting-toggle')!;
+    const checkTitle = toggle.querySelector('.check-title')!.getBoundingClientRect();
+    const checkbox = toggle.querySelector<HTMLElement>('input[type="checkbox"]')!.getBoundingClientRect();
     return {
       alignItems: getComputedStyle(option).alignItems,
       rowHeight: option.getBoundingClientRect().height,
       labelDelta: Math.abs(themeName.left - checkTitle.left),
+      toggleHeight: toggle.getBoundingClientRect().height,
+      checkboxHeight: checkbox.height,
+      checkboxCenterDelta: Math.abs(checkbox.top + checkbox.height / 2 - (checkTitle.top + checkTitle.height / 2)),
     };
   });
   expect(appearanceLayout.alignItems).toBe('center');
   expect(appearanceLayout.rowHeight).toBeGreaterThanOrEqual(43.5);
   expect(appearanceLayout.labelDelta).toBeLessThanOrEqual(2.5);
+  expect(appearanceLayout.toggleHeight).toBeGreaterThanOrEqual(43.5);
+  expect(appearanceLayout.checkboxHeight).toBeGreaterThanOrEqual(43.5);
+  expect(appearanceLayout.checkboxCenterDelta).toBeLessThanOrEqual(1.5);
   await settings.locator('.settings-tab', { hasText: 'filters' }).tap();
   expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
   await page.waitForTimeout(180);
