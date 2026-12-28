@@ -73,7 +73,7 @@ export interface HelpKey {
 export const NORMAL_KEYS: HelpKey[] = [
   { keys: 'i / a', action: 'Insert' },
   { keys: ':', action: 'Command line (touch: [ : ])' },
-  { keys: 'j / k', action: 'Down / up' },
+  { keys: 'h / j / k / l', action: 'Left / down / up / right' },
   { keys: 'gg / G', action: 'Top / bottom' },
   { keys: 'Ctrl+d / Ctrl+u', action: 'Half page' },
   { keys: 'Ctrl+f / Ctrl+b', action: 'Full page' },

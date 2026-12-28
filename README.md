@@ -64,7 +64,7 @@ Pass `--host 0.0.0.0` to `./start.sh` to expose the dev server on your network.
 
 ## Keys and commands
 
-**NORMAL:** `i`/`a`/`I`/`A` insert · `:` command · `j`/`k` scroll · `gg`/`G` top/bottom · `Ctrl+d`/`Ctrl+u` half page · `Ctrl+f`/`Ctrl+b` page · `ZQ` panic wipe · `Esc` leave/close. In INSERT, `Enter` sends and `Esc` returns to NORMAL. The `[ send ]` button sends the current draft from NORMAL or INSERT (it never switches modes; a dismissed mobile keyboard leaves your draft ready to send). `/` is literal text. On phones/tablets (or any touch screen) tap the `[ : ]` control next to `[ img ]` to open COMMAND with the keyboard.
+**NORMAL:** `i`/`a`/`I`/`A` insert · `:` command · `h`/`j`/`k`/`l` left/down/up/right · `gg`/`G` top/bottom · `Ctrl+d`/`Ctrl+u` half page · `Ctrl+f`/`Ctrl+b` page · `ZQ` panic wipe · `Esc` leave/close. In INSERT, `Enter` sends and `Esc` returns to NORMAL. The `[ send ]` button sends the current draft from NORMAL or INSERT (it never switches modes; a dismissed mobile keyboard leaves your draft ready to send). `/` is literal text. On phones/tablets (or any touch screen) tap the `[ : ]` control next to `[ img ]` to open COMMAND with the keyboard.
 
 | Command | Action |
 | --- | --- |
@@ -85,7 +85,7 @@ Pass `--host 0.0.0.0` to `./start.sh` to expose the dev server on your network.
 
 ## Development and deployment
 
-- Checks: `npm run lint`, `npm run typecheck`, `npm test` (68 unit tests), `npm run test:e2e` (205 collected: 58 pass, 147 device-gated skips), `npm run check:bundle` (initial JS 98.20 KB gzip, budget 100 KB).
+- Checks: `npm run lint`, `npm run typecheck`, `npm test` (68 unit tests), `npm run test:e2e` (205 collected: 58 pass, 147 device-gated skips), `npm run check:bundle` (initial JS 98.25 KB gzip, budget 100 KB).
 - Pushes to `main` deploy automatically to GitHub Pages via `.github/workflows/deploy.yml`. The workflow builds with `PAGES_BASE=/heavenchat/` so assets resolve under the project subpath, runs checks, and deploys the artifact. Local builds use `/`.
 - Enable **Settings → Pages → Source: GitHub Actions** once in the repository. GitHub Pages ignores `public/_headers`, but the built-in `<meta>` CSP and referrer policy still apply.
 - Protocol notes: [`docs/PROTOCOL_COMPATIBILITY.md`](docs/PROTOCOL_COMPATIBILITY.md) · Verification log: [`docs/VERIFICATION.md`](docs/VERIFICATION.md).

@@ -60,6 +60,19 @@ test('Vim pass: normal keys, ":" command line, :q, modes, read-only input, Esc l
   await expect.poll(async () => (await metrics()).top).toBeLessThan(bottom - 120);
   await page.keyboard.press('Control+f');
   await expect.poll(async () => { const m = await metrics(); return m.max - m.top; }).toBeLessThanOrEqual(2);
+  // h / l scroll horizontally when the active view has horizontal overflow.
+  await scroll.evaluate((el) => {
+    const probe = document.createElement('div');
+    probe.id = 'hscroll-probe';
+    probe.style.cssText = 'width:2000px;height:1px';
+    el.append(probe);
+  });
+  expect(await scroll.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeGreaterThan(120);
+  await page.keyboard.press('l');
+  await expect.poll(async () => scroll.evaluate((el) => Math.round(el.scrollLeft))).toBeGreaterThan(30);
+  await page.keyboard.press('h');
+  await expect.poll(async () => scroll.evaluate((el) => Math.round(el.scrollLeft))).toBe(0);
+  await scroll.evaluate((el) => el.querySelector('#hscroll-probe')?.remove());
 
   // Read-only Notes input is interactive: i/a enter INSERT, typing works, Send is disabled and Enter cannot send.
   await page.keyboard.press('i');

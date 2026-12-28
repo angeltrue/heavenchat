@@ -9280,9 +9280,13 @@ export class App {
     return this.refs?.content.querySelector<HTMLElement>('.feed-scroll, .dm-thread-scroll') ?? null;
   }
 
-  private scrollActiveBy(delta: number): void {
+  private scrollActiveBy(delta: number, horizontal = false): void {
     const el = this.scrollEl();
     if (!el) return;
+    if (horizontal) {
+      el.scrollLeft = clamp(el.scrollLeft + delta, 0, Math.max(0, el.scrollWidth - el.clientWidth));
+      return;
+    }
     el.scrollTop = clamp(el.scrollTop + delta, 0, Math.max(0, el.scrollHeight - el.clientHeight));
   }
 
@@ -9332,6 +9336,10 @@ export class App {
         ev.preventDefault();
         this.enterCommand('');
         break;
+      case 'h':
+        ev.preventDefault();
+        this.scrollActiveBy(-54, true);
+        break;
       case 'j':
         ev.preventDefault();
         this.scrollActiveBy(54);
@@ -9339,6 +9347,10 @@ export class App {
       case 'k':
         ev.preventDefault();
         this.scrollActiveBy(-54);
+        break;
+      case 'l':
+        ev.preventDefault();
+        this.scrollActiveBy(54, true);
         break;
       case 'G':
         ev.preventDefault();
