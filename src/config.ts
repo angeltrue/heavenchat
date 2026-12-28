@@ -74,7 +74,7 @@ export const THEMES: { id: ThemeId; name: string; note: string }[] = [
   { id: 'blade-runner', name: 'Blade Runner', note: 'neon blue' },
   { id: 'matrix', name: 'Matrix', note: 'green' },
   { id: 'burning-chrome', name: 'Burning Chrome', note: 'white' },
-  { id: 'hardwired', name: 'Hardwired', note: 'red' },
+  { id: 'hardwired', name: 'Vyperpunk', note: 'red' },
   { id: 'cyberpunk', name: 'Cyberpunk 2077', note: 'magenta' },
 ];
 

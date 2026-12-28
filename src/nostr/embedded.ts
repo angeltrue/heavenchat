@@ -120,8 +120,13 @@ export async function parseBitchatPacket(bytes: Uint8Array): Promise<ParsedPacke
   return { version, type, payload };
 }
 
-/** Parse private-message packet TLV content: [0x00 id len1][0x01 content len1] or [0x02 content len2]. */
-export function parsePrivateMessageTlv(data: Uint8Array): string | null {
+export interface ParsedPrivateMessageTlv {
+  messageId: string;
+  content: string;
+}
+
+/** Parse private-message TLV fields: [0x00 id len1][0x01 content len1] or [0x02 content len2]. */
+export function parsePrivateMessageTlvFields(data: Uint8Array): ParsedPrivateMessageTlv | null {
   let cursor = 0;
   let messageId: string | null = null;
   let content: string | null = null;
@@ -157,14 +162,25 @@ export function parsePrivateMessageTlv(data: Uint8Array): string | null {
     }
   }
   if (messageId === null || content === null) return null;
-  return content;
+  return { messageId, content };
+}
+
+/** Parse private-message packet TLV content and return only the message text. */
+export function parsePrivateMessageTlv(data: Uint8Array): string | null {
+  return parsePrivateMessageTlvFields(data)?.content ?? null;
+}
+
+export interface DecodedBitchatEmbedded {
+  content: string;
+  /** Bitchat TLV message id (glub/Bitchat use this as the DM message id). */
+  messageId: string;
 }
 
 /**
- * Decode an embedded packet into its private message text.
+ * Decode an embedded packet into its private message text and TLV message id.
  * Returns null for unsupported packet/noise types, groups, receipts, or malformed data.
  */
-export async function decodeBitchatEmbedded(content: string): Promise<string | null> {
+export async function decodeBitchatEmbeddedPacket(content: string): Promise<DecodedBitchatEmbedded | null> {
   if (!content.startsWith('bitchat1:') || content.length > 100_000) return null;
   const bytes = base64UrlToBytes(content.slice('bitchat1:'.length));
   if (!bytes) return null;
@@ -173,9 +189,17 @@ export async function decodeBitchatEmbedded(content: string): Promise<string | n
   if (packet.type !== 0x11) return null; // MessageType.noiseEncrypted
   const payload = packet.payload;
   if (payload.length < 3 || payload[0] !== 0x01) return null; // NoisePayloadType.privateMessage
-  const text = parsePrivateMessageTlv(payload.slice(1));
-  if (text === null || utf8Len(text) > DEFAULTS.maxDmReceiveBytes) return null;
-  return text;
+  const fields = parsePrivateMessageTlvFields(payload.slice(1));
+  if (!fields || utf8Len(fields.content) > DEFAULTS.maxDmReceiveBytes) return null;
+  return fields;
+}
+
+/**
+ * Decode an embedded packet into its private message text.
+ * Returns null for unsupported packet/noise types, groups, receipts, or malformed data.
+ */
+export async function decodeBitchatEmbedded(content: string): Promise<string | null> {
+  return (await decodeBitchatEmbeddedPacket(content))?.content ?? null;
 }
 
 import { bitchatMediaKind, parseBitchatMediaMarker } from './mediaMarker';

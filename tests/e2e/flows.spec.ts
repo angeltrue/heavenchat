@@ -47,9 +47,10 @@ test('Geohash chat: join, send kind-20000 with nickname/client tags, mentions, l
   const sent = (await publishedEvents(page)).find((e: any) => e.kind === 20000 && e.content === 'hello from heaven');
   expect(sent.tags).toEqual(expect.arrayContaining([['g', 'u4pruy'], ['n', 'Tester'], ['client', 'heaven']]));
   expect(sent.tags.some((t: string[]) => t[0] === 't' && t[1] === 'teleport')).toBe(false);
-  // Outgoing geohash chat is mined to the configured NIP-13 bits (default 12) with a nonce commitment.
-  expect(validatedDifficulty(sent)).toBeGreaterThanOrEqual(12);
-  expect(sent.tags.find((t: string[]) => t[0] === 'nonce')?.[2]).toBe('12');
+  // Outgoing geohash chat is mined to at least 16 NIP-13 bits (NYM first-message floor) and carries an `ms` tag.
+  expect(validatedDifficulty(sent)).toBeGreaterThanOrEqual(16);
+  expect(sent.tags.find((t: string[]) => t[0] === 'nonce')?.[2]).toBe('16');
+  expect(sent.tags.find((t: string[]) => t[0] === 'ms')?.[1]).toMatch(/^[1-9][0-9]{0,15}$/);
   expect(sent.pubkey).toBe(seed.identities.me.pk);
   expect(sent.pubkey).not.toBe(seed.identities.alice.pk);
   await expect(ownRow.locator('.nick')).toHaveText(new RegExp(`^Tester#${sent.pubkey.slice(-4)}$`));

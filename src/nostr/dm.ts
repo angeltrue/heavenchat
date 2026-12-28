@@ -1,8 +1,8 @@
 import { finalizeEvent, generateSecretKey, getEventHash, getPublicKey, verifyEvent, type Event, type UnsignedEvent } from 'nostr-tools/pure';
 import * as nip44 from 'nostr-tools/nip44';
 import { DEFAULTS, KINDS } from '../config';
-import type { LegacyEncryptCapable, LegacyDecryptCapable, Signer } from '../types';
-import { isValidPubkeyHex, randomPastTimestamp, safeJsonParse, utf8Len } from '../utils';
+import type { DmConversation, DmMessage, LegacyEncryptCapable, LegacyDecryptCapable, Signer } from '../types';
+import { bytesToHexString, isValidPubkeyHex, randomBytes, randomPastTimestamp, safeJsonParse, utf8Len } from '../utils';
 import { validateEventShape, validateRumorObject, tagValues } from './validate';
 import { minePowTag, MiningCancelledError } from './powCore';
 
@@ -87,27 +87,26 @@ export async function buildWrapsForRumor(
   return { rumor, peerWrap, selfWrap };
 }
 
-/**
- * Build the Bitchat/glub-compatible legacy v2 peer wrap for a kind-14 text DM.
- * Deployed glub.chat and older Bitchat geohash-DM clients only decrypt legacy `v2:` envelopes
- * whose rumor content is an embedded `bitchat1:` packet with empty inner tags. The embedded TLV
- * message id is the standard NIP-44 rumor id, so clients that accept both formats dedupe them.
- * Only local keys can derive the XChaCha ECDH key; remote signers skip this wrap.
- */
-export async function buildBitchatLegacyPeerWrap(rumor: Rumor, signer: Signer, me: string, peer: string): Promise<Event | null> {
-  if (rumor.kind !== KINDS.dm) return null;
-  if (utf8Len(rumor.content) > 255) return null;
+async function buildBitchatLegacyEmbeddedPeerWrap(
+  embeddedText: string,
+  tlvMessageId: string,
+  createdAt: number,
+  signer: Signer,
+  me: string,
+  peer: string,
+): Promise<Event | null> {
+  if (!embeddedText || !tlvMessageId) return null;
   const legacySigner = signer as Partial<LegacyEncryptCapable>;
   if (typeof legacySigner.encryptLegacyV2 !== 'function') return null;
   let embedded: string | null;
   try {
     const embeddedMod = await import('./embedded');
-    embedded = embeddedMod.encodeBitchatEmbedded(rumor.content, { messageId: rumor.id, timestampMs: rumor.created_at * 1000 });
+    embedded = embeddedMod.encodeBitchatEmbedded(embeddedText, { messageId: tlvMessageId, timestampMs: createdAt * 1000 });
   } catch {
     return null;
   }
   if (!embedded) return null;
-  const legacyRumor = buildRumor(me, KINDS.dm, [], embedded, rumor.created_at);
+  const legacyRumor = buildRumor(me, KINDS.dm, [], embedded, createdAt);
   const sealContent = await legacySigner.encryptLegacyV2(peer, JSON.stringify(legacyRumor));
   const seal = await signer.signEvent({
     kind: KINDS.seal,
@@ -132,6 +131,43 @@ export async function buildBitchatLegacyPeerWrap(rumor: Rumor, signer: Signer, m
   } finally {
     wrapKey.fill(0);
   }
+}
+
+/**
+ * Build the Bitchat/glub-compatible legacy v2 peer wrap for a kind-14 text DM.
+ * Deployed glub.chat and older Bitchat geohash-DM clients only decrypt legacy `v2:` envelopes
+ * whose rumor content is an embedded `bitchat1:` packet with empty inner tags. The embedded TLV
+ * message id matches the shared standard message alias (x tag / standard rumor id) so clients
+ * that accept both formats reference the same id for reactions. Only local keys can derive the
+ * XChaCha ECDH key; remote signers skip this wrap.
+ */
+export async function buildBitchatLegacyPeerWrap(
+  rumor: Rumor,
+  signer: Signer,
+  me: string,
+  peer: string,
+  opts: { messageId?: string } = {},
+): Promise<Event | null> {
+  if (rumor.kind !== KINDS.dm) return null;
+  if (utf8Len(rumor.content) > 255) return null;
+  return buildBitchatLegacyEmbeddedPeerWrap(rumor.content, opts.messageId ?? rumor.id, rumor.created_at, signer, me, peer);
+}
+
+/**
+ * Build the Bitchat/glub/NYM legacy v2 peer wrap for a compact `[react:<id8>:<emoji>]`
+ * control message. glub and Bitchat treat DM reactions as ordinary text controls; NYM
+ * accepts them from verified Bitchat-format envelopes as a toggle as well.
+ */
+export async function buildBitchatLegacyControlPeerWrap(
+  controlText: string,
+  messageId: string,
+  signer: Signer,
+  me: string,
+  peer: string,
+  createdAt = Math.floor(Date.now() / 1000),
+): Promise<Event | null> {
+  if (utf8Len(controlText) > 255) return null;
+  return buildBitchatLegacyEmbeddedPeerWrap(controlText, messageId, createdAt, signer, me, peer);
 }
 
 /** Decrypt the standard NIP-17 layers and validate wrapper, seal and rumor authentication. */
@@ -236,7 +272,8 @@ export function participantForRumor(rumor: Rumor, me: string): ParticipantInfo |
     return { peer: others[0]!, selfCopy: true };
   }
   if (pTags.length > 0) {
-    if (!pTags.includes(me)) return null;
+    // Target-author `p` tags on DM reactions can name only the sender (for example a
+    // reaction to one's own message), so accept any p tags restricted to me + author.
     const thirdParties = pTags.filter((p) => p !== me && p !== rumor.pubkey);
     if (thirdParties.length > 0) return null;
   }
@@ -245,4 +282,367 @@ export function participantForRumor(rumor: Rumor, me: string): ParticipantInfo |
 
 export function wrapTimingSanity(createdAt: number): boolean {
   return Number.isInteger(createdAt) && createdAt > 0 && createdAt <= Math.floor(Date.now() / 1000) + 900;
+}
+
+/** Decode a Bitchat embedded DM payload, preserving its TLV message id. */
+export async function decodeEmbeddedDmPayload(content: string): Promise<{ content: string; messageId?: string } | null> {
+  if (!content.startsWith('bitchat1:')) return { content };
+  try {
+    const embedded = await import('./embedded');
+    const decoded = await embedded.decodeBitchatEmbeddedPacket(content);
+    if (!decoded) return null;
+    return { content: decoded.content, messageId: decoded.messageId };
+  } catch {
+    return null;
+  }
+}
+
+// ───────────────────────────── DM reaction interop state ─────────────────────────────
+
+export interface DmReactionTrack {
+  /** Compact `[react:...]` control message ids (odd count = active toggle). */
+  compactIds: Set<string>;
+  /** Latest explicit NIP-25 kind-7 reaction state, which takes precedence when present. */
+  standardAction?: 'add' | 'remove';
+  standardTs?: number;
+  standardId?: string;
+}
+
+export interface DmPendingReactionOp {
+  peer: string;
+  target: string;
+  mode: 'standard' | 'compact';
+  sender: string;
+  emoji: string;
+  id: string;
+  action?: 'add' | 'remove';
+  created_at: number;
+}
+
+/**
+ * Tracks cross-client DM reactions: NYM explicit kind-7 add/remove reactions (targeted
+ * by x/NYM id or rumor id), Bitchat/glub compact toggles (targeted by message-id prefix,
+ * usually their TLV id), dual copies from the same actor, and controls that arrive before
+ * their target message. Kept in the lazy DM chunk to stay out of the initial bundle.
+ */
+export class DmReactionStore {
+  private tracks = new WeakMap<DmMessage, Map<string, DmReactionTrack>>();
+  private pending: DmPendingReactionOp[] = [];
+
+  constructor(
+    private readonly onChange: (peer: string, msg: DmMessage, sender: string, emoji: string, active: boolean) => void,
+  ) {}
+
+  reset(): void {
+    this.tracks = new WeakMap();
+    this.pending = [];
+  }
+
+  private key(sender: string, emoji: string): string {
+    return `${sender.toLowerCase()}|${emoji}`;
+  }
+
+  private trackFor(msg: DmMessage, sender: string, emoji: string): DmReactionTrack {
+    let tracks = this.tracks.get(msg);
+    if (!tracks) {
+      tracks = new Map();
+      this.tracks.set(msg, tracks);
+    }
+    const key = this.key(sender, emoji);
+    let track = tracks.get(key);
+    if (!track) {
+      track = { compactIds: new Set() };
+      tracks.set(key, track);
+    }
+    return track;
+  }
+
+  aliases(msg: DmMessage): string[] {
+    const out = new Set<string>();
+    const add = (value: string | undefined): void => {
+      const v = value?.trim().toLowerCase();
+      if (v) out.add(v);
+    };
+    add(msg.id);
+    add(msg.nymMessageId);
+    add(msg.bitchatMessageId);
+    for (const a of msg.aliases ?? []) add(a);
+    return [...out];
+  }
+
+  matchesTarget(msg: DmMessage, target: string, mode: 'exact' | 'prefix'): boolean {
+    const t = target.trim().toLowerCase();
+    if (!t) return false;
+    for (const alias of this.aliases(msg)) {
+      if (mode === 'prefix' ? alias.startsWith(t) : alias === t) return true;
+    }
+    return false;
+  }
+
+  findMessage(conv: DmConversation, target: string, mode: 'exact' | 'prefix'): DmMessage | null {
+    const t = target.trim().toLowerCase();
+    if (!t) return null;
+    let prefixMatch: DmMessage | null = null;
+    for (const id of conv.order) {
+      const msg = conv.messages.get(id);
+      if (!msg) continue;
+      for (const alias of this.aliases(msg)) {
+        if (mode === 'prefix') {
+          if (alias.startsWith(t)) {
+            if (!prefixMatch || msg.created_at > prefixMatch.created_at) prefixMatch = msg;
+            break;
+          }
+        } else if (alias === t) {
+          return msg;
+        }
+      }
+    }
+    return mode === 'prefix' ? prefixMatch : null;
+  }
+
+  private setPresence(msg: DmMessage, sender: string, emoji: string, reactionId: string | null): void {
+    const pk = sender.toLowerCase();
+    let map = msg.reactions.byContent.get(emoji);
+    if (reactionId === null) {
+      if (!map) return;
+      const prev = map.get(pk);
+      if (prev === undefined) return;
+      map.delete(pk);
+      msg.reactions.eventIds.delete(prev);
+      if (!map.size) msg.reactions.byContent.delete(emoji);
+      return;
+    }
+    if (!map) {
+      map = new Map();
+      msg.reactions.byContent.set(emoji, map);
+    }
+    const prev = map.get(pk);
+    if (prev && prev !== reactionId) msg.reactions.eventIds.delete(prev);
+    map.set(pk, reactionId);
+    msg.reactions.eventIds.add(reactionId);
+  }
+
+  private sync(peer: string, msg: DmMessage, sender: string, emoji: string, track: DmReactionTrack): void {
+    const pk = sender.toLowerCase();
+    const active = track.standardAction !== undefined ? track.standardAction === 'add' : track.compactIds.size % 2 === 1;
+    let reactionId: string | null = null;
+    if (active) {
+      if (track.standardAction === 'add' && track.standardId) {
+        reactionId = track.standardId;
+      } else {
+        const ids = [...track.compactIds];
+        reactionId = ids[ids.length - 1] ?? track.standardId ?? `${msg.id}:${pk}:${emoji}`;
+      }
+    }
+    this.setPresence(msg, pk, emoji, reactionId);
+    this.onChange(peer, msg, pk, emoji, active);
+  }
+
+  private queue(op: DmPendingReactionOp): void {
+    if (this.pending.some((p) => p.peer === op.peer && p.mode === op.mode && p.id === op.id)) return;
+    if (this.pending.length >= DEFAULTS.maxPendingReactions) return;
+    this.pending.push(op);
+  }
+
+  applyStandard(
+    conv: DmConversation | undefined,
+    peer: string,
+    targetId: string,
+    emoji: string,
+    sender: string,
+    reactionId: string,
+    action: 'add' | 'remove',
+    createdAt: number,
+  ): void {
+    const msg = conv ? this.findMessage(conv, targetId, 'exact') : null;
+    if (!msg) {
+      this.queue({ peer, target: targetId, mode: 'standard', sender, emoji, id: reactionId, action, created_at: createdAt });
+      return;
+    }
+    this.applyStandardMessage(peer, msg, emoji, sender, reactionId, action, createdAt);
+  }
+
+  private applyStandardMessage(
+    peer: string,
+    msg: DmMessage,
+    emoji: string,
+    sender: string,
+    reactionId: string,
+    action: 'add' | 'remove',
+    createdAt: number,
+  ): void {
+    const pk = sender.toLowerCase();
+    const track = this.trackFor(msg, pk, emoji);
+    if (track.standardTs !== undefined && createdAt < track.standardTs) return;
+    if (track.standardTs === createdAt && action === 'add' && track.standardAction === 'remove') return;
+    track.standardTs = createdAt;
+    track.standardAction = action;
+    track.standardId = reactionId;
+    this.sync(peer, msg, pk, emoji, track);
+  }
+
+  applyCompact(
+    conv: DmConversation | undefined,
+    peer: string,
+    targetPrefix: string,
+    emoji: string,
+    sender: string,
+    controlId: string,
+    createdAt: number,
+  ): void {
+    const msg = conv ? this.findMessage(conv, targetPrefix, 'prefix') : null;
+    if (!msg) {
+      this.queue({ peer, target: targetPrefix, mode: 'compact', sender, emoji, id: controlId, created_at: createdAt });
+      return;
+    }
+    this.applyCompactMessage(peer, msg, emoji, sender, controlId);
+  }
+
+  private applyCompactMessage(peer: string, msg: DmMessage, emoji: string, sender: string, controlId: string): void {
+    const pk = sender.toLowerCase();
+    const track = this.trackFor(msg, pk, emoji);
+    if (track.compactIds.has(controlId)) return;
+    if (track.compactIds.size >= 1024) return; // preserve parity; bounded per message/emoji/sender
+    track.compactIds.add(controlId);
+    this.sync(peer, msg, pk, emoji, track);
+  }
+
+  standardTimestamp(msg: DmMessage, sender: string, emoji: string): number | undefined {
+    return this.tracks.get(msg)?.get(this.key(sender, emoji))?.standardTs;
+  }
+
+  /** Apply a locally-sent reaction state after its standard wrap was accepted. */
+  applyOwnReaction(peer: string, msg: DmMessage, sender: string, emoji: string, on: boolean, reactionId: string, createdAt: number): void {
+    this.applyStandardMessage(peer, msg, emoji, sender, reactionId, on ? 'add' : 'remove', createdAt);
+  }
+
+  removeByReactionId(peer: string, reactionId: string, sender: string, conv: DmConversation | undefined): void {
+    if (!conv) return;
+    const pk = sender.toLowerCase();
+    for (const msg of conv.messages.values()) {
+      const tracks = this.tracks.get(msg);
+      if (tracks) {
+        for (const [key, track] of tracks) {
+          if (!key.startsWith(`${pk}|`)) continue;
+          if (track.standardId !== reactionId) continue;
+          const emoji = key.slice(pk.length + 1);
+          track.standardAction = 'remove';
+          this.sync(peer, msg, pk, emoji, track);
+          return;
+        }
+      }
+      for (const [emoji, map] of [...msg.reactions.byContent]) {
+        if (map.get(pk) !== reactionId) continue;
+        const track = tracks?.get(this.key(pk, emoji));
+        if (track) {
+          track.standardAction = 'remove';
+          track.standardId = reactionId;
+          this.sync(peer, msg, pk, emoji, track);
+        } else {
+          this.setPresence(msg, pk, emoji, null);
+          this.onChange(peer, msg, pk, emoji, false);
+        }
+        return;
+      }
+    }
+  }
+
+  findExistingForText(
+    conv: DmConversation,
+    p: { id: string; sender: string; fromMe: boolean; created_at: number; content: string; nymMessageId?: string; bitchatMessageId?: string },
+    aliases: string[],
+  ): DmMessage | null {
+    for (const alias of aliases) {
+      const existing = this.findMessage(conv, alias, 'exact');
+      if (existing) return existing;
+    }
+    if (!p.content || (!p.nymMessageId && !p.bitchatMessageId)) return null;
+    // NYM dual-sends a standard `x`-tagged copy and a legacy bitchat copy for Bitchat peers.
+    for (const msg of conv.messages.values()) {
+      if (msg.fromMe !== p.fromMe || msg.sender !== p.sender || msg.content !== p.content) continue;
+      if (Math.abs(msg.created_at - p.created_at) > 2) continue;
+      if ((msg.nymMessageId && p.bitchatMessageId) || (msg.bitchatMessageId && p.nymMessageId)) return msg;
+    }
+    return null;
+  }
+
+  resolveForMessage(peer: string, msg: DmMessage): void {
+    if (!this.pending.length) return;
+    const rest: DmPendingReactionOp[] = [];
+    for (const op of this.pending) {
+      if (op.peer === peer && this.matchesTarget(msg, op.target, op.mode === 'compact' ? 'prefix' : 'exact')) {
+        if (op.mode === 'compact') this.applyCompactMessage(peer, msg, op.emoji, op.sender, op.id);
+        else this.applyStandardMessage(peer, msg, op.emoji, op.sender, op.id, op.action ?? 'add', op.created_at);
+      } else {
+        rest.push(op);
+      }
+    }
+    this.pending = rest;
+  }
+
+  mergeAliases(msg: DmMessage, aliases: string[], nymMessageId?: string, bitchatMessageId?: string): void {
+    const set = new Set(msg.aliases ?? []);
+    for (const a of aliases) if (a) set.add(a);
+    set.delete(msg.id);
+    msg.aliases = [...set];
+    if (nymMessageId && !msg.nymMessageId) msg.nymMessageId = nymMessageId;
+    if (bitchatMessageId && !msg.bitchatMessageId) msg.bitchatMessageId = bitchatMessageId;
+  }
+
+  addAliases(msg: DmMessage, aliases: (string | undefined)[]): void {
+    const set = new Set(msg.aliases ?? []);
+    for (const a of aliases) if (a) set.add(a);
+    set.delete(msg.id);
+    msg.aliases = [...set];
+  }
+}
+
+export interface DmReactionPlan {
+  /** Target id for NIP-17 kind-7 reactions (NYM renders x-tagged messages by x id). */
+  target: string;
+  /** Compact `[react:<short>:<emoji>]` control text for Bitchat/glub. */
+  compactText: string;
+  /** Whether the legacy compact control should accompany the kind-7 reaction. */
+  compactAllowed: boolean;
+}
+
+export function dmReactionPlan(conv: DmConversation | undefined, msg: DmMessage, emoji: string): DmReactionPlan {
+  const target = msg.nymMessageId ?? msg.id;
+  const compactTarget = msg.nymMessageId ?? msg.bitchatMessageId ?? msg.id;
+  const peerNym = [...(conv?.messages.values() ?? [])].some((m) => !m.fromMe && m.sender === msg.peer && !!m.nymMessageId);
+  return {
+    target,
+    compactText: `[react:${compactTarget.slice(0, 8)}:${emoji}]`,
+    // NYM's standard kind-7 already works on x-tagged messages; a parallel compact
+    // toggle would desync NYM's Bitchat parity marker. Keep compact for legacy-only
+    // targets and for non-NYM/unknown peers.
+    compactAllowed: !peerNym || !msg.nymMessageId,
+  };
+}
+
+export function buildDmReactionRumor(
+  me: string,
+  target: string,
+  targetAuthor: string,
+  emoji: string,
+  remove: boolean,
+  createdAt: number,
+): Rumor {
+  const tags: string[][] = [['e', target], ['p', targetAuthor], ['k', String(KINDS.giftWrap)]];
+  if (remove) tags.push(['action', 'remove']);
+  tags.push(['client', 'heaven']);
+  return buildRumor(me, KINDS.reaction, tags, emoji, createdAt);
+}
+
+export function buildDmReactionDeleteRumor(me: string, reactionId: string, peer: string, createdAt: number): Rumor {
+  return buildRumor(me, KINDS.delete, [['e', reactionId], ['p', peer], ['client', 'heaven']], '', createdAt);
+}
+
+/** Bitchat/glub-style uppercase UUID message/control id. */
+export function randomUuidUpper(): string {
+  const b = randomBytes(16);
+  b[6] = (b[6]! & 0x0f) | 0x40;
+  b[8] = (b[8]! & 0x3f) | 0x80;
+  const hex = bytesToHexString(b).toUpperCase();
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }

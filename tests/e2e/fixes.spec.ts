@@ -3,10 +3,10 @@ import { createHash } from 'node:crypto';
 import * as nip19 from 'nostr-tools/nip19';
 import { unwrapEvent as unwrapNip17Event } from 'nostr-tools/nip17';
 import { verifyEvent } from 'nostr-tools/pure';
-import { buildSeed, makeEvent, makeDmWrap, profileEvent, unwrapDmWrap, unwrapLegacyDmWrap } from './seed';
+import { buildSeed, makeEvent, makeDmWrap, makeLegacyDmWrap, profileEvent, unwrapDmWrap, unwrapLegacyDmWrap } from './seed';
 import { connectionList, installFakeRelay, publishedEvents, publishedOn, pushEvent, seedRelayOnly } from './fake-relay';
 import { bootFresh, dismissToast, enterInsert, joinChannel, openFold, openMessageMenu, openSettings, switchIdentity } from './helpers';
-import { decodeBitchatEmbedded, encodeBitchatEmbedded, parseBitchatPacket } from '../../src/nostr/embedded';
+import { decodeBitchatEmbedded, decodeBitchatEmbeddedPacket, encodeBitchatEmbedded, parseBitchatPacket } from '../../src/nostr/embedded';
 import { base64UrlToBytes } from '../../src/utils';
 import { validatedDifficulty } from '../../src/nostr/powCore';
 
@@ -414,8 +414,8 @@ test('Chat mentions with spaces/symbols, replies, NIP-25 reactions, generic * ac
   expect(reactionETag?.[2]).toMatch(/^wss:\/\//);
   expect(reactionETag?.[3]).toBe(seed.identities.bob.pk);
   expect(reactionEv.tags).toEqual(expect.arrayContaining([['p', seed.identities.bob.pk, reactionETag?.[2]], ['k', '20000'], ['g', 'u4pruy'], ['client', 'heaven']]));
-  expect(reactionEv.tags.find((t: string[]) => t[0] === 'nonce')?.[2]).toBe('12');
-  expect(validatedDifficulty(reactionEv)).toBeGreaterThanOrEqual(12);
+  expect(reactionEv.tags.find((t: string[]) => t[0] === 'nonce')?.[2]).toBe('16');
+  expect(validatedDifficulty(reactionEv)).toBeGreaterThanOrEqual(16);
   const ownChatPubkey = (await publishedEvents(page)).find((e: any) => e.kind === 20000 && e.content === replyContent)?.pubkey;
   expect(reactionEv.pubkey).toBe(ownChatPubkey);
   // Compact `[react:<id8>:<emoji>]` geohash control is also published for clients using that format.
@@ -423,7 +423,11 @@ test('Chat mentions with spaces/symbols, replies, NIP-25 reactions, generic * ac
   await expect.poll(async () => (await publishedEvents(page)).some((e: any) => e.kind === 20000 && e.content === compactFire), { timeout: 10_000 }).toBe(true);
   const compactEv = (await publishedEvents(page)).find((e: any) => e.kind === 20000 && e.content === compactFire);
   expect(compactEv.tags).toEqual(expect.arrayContaining([['g', 'u4pruy'], ['client', 'heaven']]));
-  expect(validatedDifficulty(compactEv)).toBeGreaterThanOrEqual(12);
+  expect(compactEv.tags.find((t: string[]) => t[0] === 'ms')?.[1]).toMatch(/^[1-9][0-9]{0,15}$/);
+  expect(validatedDifficulty(compactEv)).toBeGreaterThanOrEqual(16);
+  // Public geohash events publish only to near vetted/upstream relays, never far built-ins.
+  expect(await publishedOn(page, 'wss://relay.damus.io')).not.toEqual(expect.arrayContaining([expect.objectContaining({ id: compactEv.id })]));
+  expect(await publishedOn(page, 'wss://nostr-sweden.duckdns.org')).toEqual(expect.arrayContaining([expect.objectContaining({ id: compactEv.id })]));
   await expect(page.locator('.chat-msg', { hasText: '[react:' })).toHaveCount(0);
   await pushEvent(page, makeEvent(seed.identities.carol, 7, [['e', bobRowId, '', seed.identities.bob.pk], ['p', seed.identities.bob.pk], ['k', '20000'], ['g', 'u4pruy']], '🎉', now + 5));
   await expect(bobRow.locator('.reaction-chip', { hasText: '🎉' })).toBeVisible({ timeout: 10_000 });
@@ -757,7 +761,7 @@ test('Own profile picture, decluttered settings folds, Help ASCII logo + GitHub 
   await confirm.getByRole('button', { name: /^cancel$/i }).click();
 });
 
-test('Themes: Coldwave/Hardwired names and legacy migration; unusual aspect-ratio images are preserved', async ({ page }, testInfo) => {
+test('Themes: Coldwave/Vyperpunk names and legacy migration; unusual aspect-ratio images are preserved', async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== 'desktop', 'desktop flow');
   const seed = buildSeed();
   await page.route('https://media.test/photo.jpg', (route) =>
@@ -790,13 +794,37 @@ test('Themes: Coldwave/Hardwired names and legacy migration; unusual aspect-rati
   for (const h of amberHues) expect(h).toBeGreaterThanOrEqual(40);
   for (const h of amberHues) expect(h).toBeLessThanOrEqual(47);
   await openSettings(page, 'appearance');
-  await expect(page.locator('.theme-option .theme-name')).toHaveText(['Aperture', 'Coldwave', 'Blade Runner', 'Matrix', 'Burning Chrome', 'Hardwired', 'Cyberpunk 2077']);
+  await expect(page.locator('.theme-option .theme-name')).toHaveText(['Aperture', 'Coldwave', 'Blade Runner', 'Matrix', 'Burning Chrome', 'Vyperpunk', 'Cyberpunk 2077']);
   await page.locator('.theme-option', { hasText: 'Coldwave' }).click();
   await expect(page.locator('body')).toHaveAttribute('data-theme', 'coldwave');
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem('heaven:settings:v1') || '{}').theme)).toBe('coldwave');
-  await page.locator('.theme-option', { hasText: 'Hardwired' }).click();
+  await page.locator('.theme-option', { hasText: 'Vyperpunk' }).click();
   await expect(page.locator('body')).toHaveAttribute('data-theme', 'hardwired');
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem('heaven:settings:v1') || '{}').theme)).toBe('hardwired');
+  // Vyperpunk (stored id hardwired) is a pure hellish-red ramp: 24 distinct shades, accent hues near 0°.
+  const redTheme = await page.evaluate(() => {
+    const cs = getComputedStyle(document.body);
+    const shades = Array.from({ length: 24 }, (_, i) => cs.getPropertyValue(`--c${i}`).trim());
+    const hue = (hex: string): number => {
+      const raw = hex.replace('#', '');
+      const r = parseInt(raw.slice(0, 2), 16) / 255;
+      const g = parseInt(raw.slice(2, 4), 16) / 255;
+      const b = parseInt(raw.slice(4, 6), 16) / 255;
+      const max = Math.max(r, g, b);
+      const min = Math.min(r, g, b);
+      const d = max - min;
+      if (!d) return 0;
+      let h = max === r ? ((g - b) / d) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+      h *= 60;
+      return h < 0 ? h + 360 : h;
+    };
+    return { shades, hues: ['--c16', '--c17', '--c18', '--c20', '--c22', '--c23'].map((n) => hue(cs.getPropertyValue(n).trim())) };
+  });
+  expect(new Set(redTheme.shades).size).toBe(24);
+  for (const h of redTheme.hues) {
+    expect(h).toBeGreaterThanOrEqual(0);
+    expect(h).toBeLessThanOrEqual(5);
+  }
   await page.locator('.overlay-close').click();
 
   // Legacy stored ids migrate to the renamed schemes.
@@ -852,8 +880,9 @@ test('Vim-style :send posts a message to a specific geohash from Home without jo
   await expect(page.locator('.home-msg')).toHaveCount(5);
   await expect(page.locator('.top-sub')).toHaveText('5 messages');
   const sent = (await publishedEvents(page)).find((e: any) => e.kind === 20000 && e.content === 'hello from home');
-  expect(validatedDifficulty(sent)).toBeGreaterThanOrEqual(12);
-  expect(sent.tags.find((t: string[]) => t[0] === 'nonce')?.[2]).toBe('12');
+  expect(validatedDifficulty(sent)).toBeGreaterThanOrEqual(16);
+  expect(sent.tags.find((t: string[]) => t[0] === 'nonce')?.[2]).toBe('16');
+  expect(sent.tags.find((t: string[]) => t[0] === 'ms')?.[1]).toMatch(/^[1-9][0-9]{0,15}$/);
   expect(sent).toBeTruthy();
   expect(sent.tags).toEqual(expect.arrayContaining([['g', 'u4pruy'], ['client', 'heaven']]));
   expect(sent.tags.some((t: string[]) => t[0] === 't' && t[1] === 'teleport')).toBe(false);
@@ -1459,7 +1488,7 @@ test('Bitchat-compatible DMs: embedded inbound decodes, replies use standard pla
   expect(carolRumor.content.startsWith('bitchat1:')).toBe(false);
 
   // The same DM also goes out as a Bitchat/glub legacy v2 wrap carrying an embedded bitchat1 packet
-  // whose TLV message id equals the standard rumor id, so dual-format clients dedupe the copies.
+  // whose TLV message id equals the rumor's shared `x` id, so NYM/glub/Bitchat track one reaction target.
   let legacyCarolWrap: any = null;
   await expect.poll(async () => {
     const wraps = (await publishedEvents(page)).filter((e: any) => e.kind === 1059 && String(e.content).startsWith('v2:') && e.tags.some((t: string[]) => t[0] === 'p' && t[1] === seed.identities.carol.pk));
@@ -1479,7 +1508,9 @@ test('Bitchat-compatible DMs: embedded inbound decodes, replies use standard pla
   expect(legacyPacket.type).toBe(0x11);
   expect(legacyPacket.payload[0]).toBe(0x01);
   const legacyIdLen = legacyPacket.payload[2]!;
-  expect(new TextDecoder().decode(legacyPacket.payload.slice(3, 3 + legacyIdLen))).toBe(carolRumor.id);
+  const sharedDmId = carolRumor.tags.find((t: string[]) => t[0] === 'x')?.[1];
+  expect(sharedDmId).toMatch(/^[0-9a-f]{64}$/);
+  expect(new TextDecoder().decode(legacyPacket.payload.slice(3, 3 + legacyIdLen))).toBe(sharedDmId);
 
   // Bob's standard NIP-17 conversation keeps sending plaintext rumor content.
   await page.locator('.footer-nav .nav-btn[aria-label="Direct messages"]').click();
@@ -1833,6 +1864,141 @@ test('Repeated identical DM text within the same second gets distinct rumor ids'
   }, { timeout: 10_000 }).toBe(2);
   const statuses = await page.locator('.dm-thread-pane .msg.own .dm-status').evaluateAll((els) => els.map((el) => (el as HTMLElement).hidden));
   expect(statuses).toEqual([true, true]);
+});
+
+test('DM reactions interoperate: compact controls, NYM kind-7 add/remove, ID aliases, pending targets and dual copies', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'desktop flow');
+  const seed = buildSeed();
+  await installFakeRelay(page, seed.events);
+  await bootFresh(page);
+  await switchIdentity(page, seed.identities.me.nsec, 'Tester');
+  await page.locator('.footer-nav .nav-btn[aria-label="Direct messages"]').click();
+  await page.locator('.dm-item', { hasText: 'Bob' }).click();
+  const thread = page.locator('.dm-thread-pane');
+  await expect(thread).toContainText('Hey! This is Bob', { timeout: 10_000 });
+  const base = Math.floor(Date.now() / 1000);
+  const me = seed.identities.me;
+  const bob = seed.identities.bob;
+
+  // 1. Incoming glub/Bitchat legacy v2 message carries its own TLV message id (uppercase UUID).
+  const glubMid = 'ABCD1234-5678-4ABC-9DEF-1234567890AB';
+  await pushEvent(page, makeLegacyDmWrap(bob, me.pk, 'glub legacy hello', { messageId: glubMid, createdAt: base + 1 }));
+  const glubRow = thread.locator('.dm-msg', { hasText: 'glub legacy hello' });
+  await expect(glubRow).toBeVisible({ timeout: 10_000 });
+  const glubRowId = (await glubRow.getAttribute('data-message-id'))!;
+  expect(glubRowId).toMatch(/^[0-9a-f]{64}$/);
+
+  // Incoming compact control from Bob targets the glub TLV id prefix, appears as a chip, stays hidden, and toggles off.
+  await pushEvent(page, makeLegacyDmWrap(bob, me.pk, `[react:${glubMid.slice(0, 8).toLowerCase()}:🔥]`, { messageId: 'CTRL-ADD-1', createdAt: base + 2 }));
+  await expect(glubRow.locator('.reaction-chip', { hasText: '🔥' })).toBeVisible({ timeout: 10_000 });
+  await expect(thread).not.toContainText('[react:');
+  const rowsBeforeOff = await thread.locator('.dm-msg').count();
+  await pushEvent(page, makeLegacyDmWrap(bob, me.pk, `[react:${glubMid.slice(0, 8)}:🔥]`, { messageId: 'CTRL-OFF-1', createdAt: base + 3 }));
+  await expect(glubRow.locator('.reaction-chip', { hasText: '🔥' })).toHaveCount(0);
+  await expect(thread.locator('.dm-msg')).toHaveCount(rowsBeforeOff);
+
+  // 2. Incoming NYM standard message uses an `x` shared id; kind-7 reactions match it and p may name the sender (own message).
+  const xId = 'a1b2c3d4'.repeat(8);
+  await pushEvent(page, makeDmWrap(bob, me.pk, 'nym tagged hello', { tags: [['p', me.pk], ['x', xId]], createdAt: base + 4 }).wrap);
+  const nymRow = thread.locator('.dm-msg', { hasText: 'nym tagged hello' });
+  await expect(nymRow).toBeVisible({ timeout: 10_000 });
+  await pushEvent(page, makeDmWrap(bob, me.pk, '❤️', { kind: 7, tags: [['e', xId], ['p', bob.pk], ['k', '1059']], createdAt: base + 5 }).wrap);
+  await expect(nymRow.locator('.reaction-chip', { hasText: '❤️' })).toBeVisible({ timeout: 10_000 });
+  // Dual legacy compact copy from the same NYM actor does not double the chip.
+  await pushEvent(page, makeLegacyDmWrap(bob, me.pk, `[react:${xId.slice(0, 8)}:❤️]`, { messageId: 'CTRL-NYM-ADD', createdAt: base + 5 }));
+  await expect(nymRow.locator('.reaction-chip', { hasText: '❤️' })).toHaveCount(1);
+  // NYM removal is kind 7 with action=remove (not kind 5).
+  await pushEvent(page, makeDmWrap(bob, me.pk, '❤️', { kind: 7, tags: [['e', xId], ['p', bob.pk], ['k', '1059'], ['action', 'remove']], createdAt: base + 6 }).wrap);
+  await expect(nymRow.locator('.reaction-chip', { hasText: '❤️' })).toHaveCount(0);
+  // A late compact toggle cannot resurrect a standard action=remove state.
+  await pushEvent(page, makeLegacyDmWrap(bob, me.pk, `[react:${xId.slice(0, 8)}:❤️]`, { messageId: 'CTRL-NYM-LATE', createdAt: base + 7 }));
+  await expect(nymRow.locator('.reaction-chip', { hasText: '❤️' })).toHaveCount(0);
+
+  // 3. Compact control that arrives before its target is held pending and applied when the target message lands.
+  const pendingX = 'b2c3d4e5'.repeat(8);
+  const pendingMsg = makeDmWrap(bob, me.pk, 'future targeted message', { tags: [['p', me.pk], ['x', pendingX]], createdAt: base + 10 });
+  await pushEvent(page, makeLegacyDmWrap(bob, me.pk, `[react:${pendingX.slice(0, 8)}:🎉]`, { messageId: 'CTRL-PENDING', createdAt: base + 9 }));
+  await pushEvent(page, pendingMsg.wrap);
+  const pendingRow = thread.locator('.dm-msg', { hasText: 'future targeted message' });
+  await expect(pendingRow).toBeVisible({ timeout: 10_000 });
+  await expect(pendingRow.locator('.reaction-chip', { hasText: '🎉' })).toBeVisible();
+
+  // 4. Outbound heaven reaction on glub message sends both kind 7 (e=message id, k=1059) and a unique legacy compact wrap.
+  await openMessageMenu(glubRow);
+  await page.locator('.msg-menu .quick-react', { hasText: '🔥' }).click();
+  await expect(glubRow.locator('.reaction-chip', { hasText: '🔥' })).toBeVisible({ timeout: 10_000 });
+
+  const readOutbound = async () => {
+    const wraps = (await publishedEvents(page)).filter((e: any) => e.kind === 1059 && e.tags.some((t: string[]) => t[0] === 'p' && t[1] === bob.pk));
+    const standard: any[] = [];
+    const legacy: { content: string; messageId: string; wrap: any }[] = [];
+    for (const w of wraps) {
+      if (String(w.content).startsWith('v2:')) {
+        try {
+          const opened = unwrapLegacyDmWrap(w, bob.sk);
+          const decoded = await decodeBitchatEmbeddedPacket(opened.rumor.content);
+          if (decoded && decoded.content.startsWith('[react:')) legacy.push({ ...decoded, wrap: w });
+        } catch {
+          // not for bob / control
+        }
+        continue;
+      }
+      try {
+        const { rumor } = unwrapDmWrap(w, bob.sk);
+        if (rumor.kind === 7 && rumor.pubkey === me.pk) standard.push(rumor);
+      } catch {
+        // not for bob
+      }
+    }
+    return { standard, legacy };
+  };
+
+  let outbound = { standard: [] as any[], legacy: [] as { content: string; messageId: string; wrap: any }[] };
+  await expect.poll(async () => {
+    outbound = await readOutbound();
+    return outbound.standard.some((r) => r.content === '🔥' && !r.tags.some((t: string[]) => t[0] === 'action')) &&
+      outbound.legacy.some((l) => l.content === `[react:${glubMid.slice(0, 8)}:🔥]`);
+  }, { timeout: 10_000 }).toBe(true);
+  const addRumor = outbound.standard.find((r) => r.content === '🔥' && !r.tags.some((t: string[]) => t[0] === 'action'));
+  expect(addRumor.tags).toEqual(expect.arrayContaining([['e', glubRowId], ['p', bob.pk], ['k', '1059'], ['client', 'heaven']]));
+  const addLegacy = outbound.legacy.find((l) => l.content === `[react:${glubMid.slice(0, 8)}:🔥]`)!;
+  expect(addLegacy.messageId).toMatch(/^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/);
+  expect(addLegacy.wrap.tags).toEqual([['p', bob.pk]]);
+
+  // Toggling off sends kind-7 action=remove, a new compact toggle with a fresh TLV id, and legacy kind-5 deletion.
+  await glubRow.locator('.reaction-chip', { hasText: '🔥' }).click();
+  await expect(glubRow.locator('.reaction-chip', { hasText: '🔥' })).toHaveCount(0, { timeout: 10_000 });
+  await expect.poll(async () => {
+    outbound = await readOutbound();
+    const events = await publishedEvents(page);
+    const removed = outbound.standard.some((r) => r.content === '🔥' && r.tags.some((t: string[]) => t[0] === 'action' && t[1] === 'remove'));
+    const offControls = outbound.legacy.filter((l) => l.content === `[react:${glubMid.slice(0, 8)}:🔥]`);
+    const kind5 = events.some((e: any) => {
+      if (e.kind !== 1059 || String(e.content).startsWith('v2:') || !e.tags.some((t: string[]) => t[0] === 'p' && t[1] === bob.pk)) return false;
+      try {
+        const { rumor } = unwrapDmWrap(e, bob.sk);
+        return rumor.kind === 5 && rumor.tags.some((t: string[]) => t[0] === 'e' && t[1] === addRumor.id);
+      } catch {
+        return false;
+      }
+    });
+    return removed && offControls.length >= 2 && new Set(offControls.map((l) => l.messageId)).size >= 2 && kind5;
+  }, { timeout: 15_000 }).toBe(true);
+  const removeRumor = outbound.standard.find((r) => r.content === '🔥' && r.tags.some((t: string[]) => t[0] === 'action' && t[1] === 'remove'));
+  expect(removeRumor.tags).toEqual(expect.arrayContaining([['e', glubRowId], ['p', bob.pk], ['k', '1059'], ['action', 'remove']]));
+  const offControl = outbound.legacy.filter((l) => l.content === `[react:${glubMid.slice(0, 8)}:🔥]`).at(-1)!;
+  expect(offControl.messageId).not.toBe(addLegacy.messageId);
+
+  // 5. Outbound reaction to an `x`-tagged NYM message targets the x id and uses standard kind 7 only
+  // (a parallel compact toggle would desync NYM's Bitchat parity marker).
+  await openMessageMenu(nymRow);
+  await page.locator('.msg-menu .quick-react', { hasText: '🎉' }).click();
+  await expect(nymRow.locator('.reaction-chip', { hasText: '🎉' })).toBeVisible({ timeout: 10_000 });
+  await expect.poll(async () => {
+    outbound = await readOutbound();
+    return outbound.standard.some((r) => r.content === '🎉' && r.tags.some((t: string[]) => t[0] === 'e' && t[1] === xId) && r.tags.some((t: string[]) => t[0] === 'p' && t[1] === bob.pk));
+  }, { timeout: 10_000 }).toBe(true);
+  expect(outbound.legacy.some((l) => l.content === `[react:${xId.slice(0, 8)}:🎉]`)).toBe(false);
 });
 
 test('Historical DMs replayed on reload appear as old read history, not new unread notifications', async ({ page }, testInfo) => {

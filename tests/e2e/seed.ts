@@ -3,7 +3,8 @@ import * as nip19 from 'nostr-tools/nip19';
 import * as nip44 from 'nostr-tools/nip44';
 import { hexToBytes } from '@noble/hashes/utils.js';
 import { minePowCore } from '../../src/nostr/powCore';
-import { decryptLegacyV2 } from '../../src/nostr/legacyV2';
+import { decryptLegacyV2, encryptLegacyV2 } from '../../src/nostr/legacyV2';
+import { encodeBitchatEmbedded } from '../../src/nostr/embedded';
 
 export interface SeedIdentity {
   sk: Uint8Array;
@@ -175,4 +176,24 @@ export function buildSeed(): {
   add(dm.wrap);
 
   return { identities: ids, events, ids: { note1: note1.id, note2: note2.id, note3: note3.id, note5: note5.id, reply: reply.id, bobDmRumor: dm.rumor.id, chat1: chat1.id, chat2: chat2.id, chatAnon: chatAnon.id } };
+}
+
+/** Build a legacy v2 (Bitchat/glub) gift wrap from `sender` to `recipientPubkey`. */
+export function makeLegacyDmWrap(
+  sender: SeedIdentity,
+  recipientPubkey: string,
+  content: string,
+  opts: { messageId?: string; createdAt?: number; embedded?: boolean } = {},
+): Event {
+  const now = Math.floor(Date.now() / 1000);
+  const createdAt = opts.createdAt ?? now - 20;
+  const messageId = opts.messageId ?? `MB-${Math.random().toString(36).slice(2, 12)}`.toUpperCase();
+  const payload = opts.embedded === false ? content : encodeBitchatEmbedded(content, { messageId, timestampMs: createdAt * 1000 });
+  if (!payload) throw new Error('Legacy DM payload does not fit');
+  const legacyRumor: UnsignedEvent = { pubkey: sender.pk, created_at: createdAt, kind: 14, tags: [], content: payload };
+  const sealContent = encryptLegacyV2(sender.sk, recipientPubkey, JSON.stringify(legacyRumor));
+  const seal = finalizeEvent({ kind: 13, created_at: now - 500, tags: [], content: sealContent }, sender.sk) as Event;
+  const wrapSk = generateSecretKey();
+  const wrapContent = encryptLegacyV2(wrapSk, recipientPubkey, JSON.stringify(seal));
+  return finalizeEvent({ kind: 1059, created_at: now - 900, tags: [['p', recipientPubkey]], content: wrapContent }, wrapSk) as Event;
 }

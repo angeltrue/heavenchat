@@ -277,9 +277,10 @@ test('default key publishes a consolidated angel kind-0 profile; NIP-07 extensio
   expect(ev.tags.some((t: string[]) => t[0] === 't' && t[1] === 'teleport')).toBe(false);
   const nickTag = ev.tags.find((t: string[]) => t[0] === 'n');
   expect(nickTag?.[1]).toMatch(/^angel\d{4}$/);
-  // NIP-07 signature flow still mines and includes the committed PoW nonce tag.
-  expect(validatedDifficulty(ev)).toBeGreaterThanOrEqual(12);
-  expect(ev.tags.find((t: string[]) => t[0] === 'nonce')?.[2]).toBe('12');
+  // NIP-07 signature flow still mines and includes the committed PoW nonce tag (geohash floor 16).
+  expect(validatedDifficulty(ev)).toBeGreaterThanOrEqual(16);
+  expect(ev.tags.find((t: string[]) => t[0] === 'nonce')?.[2]).toBe('16');
+  expect(ev.tags.find((t: string[]) => t[0] === 'ms')?.[1]).toMatch(/^[1-9][0-9]{0,15}$/);
 });
 
 test('media loads only on click, auth-gated relays authenticate, and incoming DM PoW minimum filters wraps', async ({ page }, testInfo) => {

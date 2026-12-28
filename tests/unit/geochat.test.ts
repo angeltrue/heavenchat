@@ -2,7 +2,15 @@ import { describe, expect, it } from 'vitest';
 import { createHmac } from 'node:crypto';
 import { finalizeEvent, getPublicKey, type Event } from 'nostr-tools/pure';
 import { DEFAULTS, KINDS } from '../../src/config';
-import { GEO_RELAYS, closestGeoRelays, decodeGeohashCenter } from '../../src/nostr/geoRelays';
+import {
+  GEO_RELAYS,
+  UPSTREAM_GEO_RELAYS,
+  closestGeoRelays,
+  closestGlubGeoRelays,
+  closestUpstreamGeoRelays,
+  geohashPublishRelays,
+  decodeGeohashCenter,
+} from '../../src/nostr/geoRelays';
 import {
   buildGeohashChatTemplate,
   deriveGeohashIdentity,
@@ -74,11 +82,12 @@ describe('Geohash chat protocol', () => {
     expect(tpl).toEqual({
       kind: 20000,
       created_at: 1234,
-      tags: [['g', 'u4pruy'], ['n', 'angel1234'], ['client', 'heaven']],
+      tags: [['g', 'u4pruy'], ['n', 'angel1234'], ['ms', '1234000'], ['client', 'heaven']],
       content: 'hello',
     });
-    const plain = buildGeohashChatTemplate({ content: 'hi', geohash: 'u4pruy', nickname: '', createdAt: 1 });
-    expect(plain.tags).toEqual([['g', 'u4pruy'], ['client', 'heaven']]);
+    const plain = buildGeohashChatTemplate({ content: 'hi', geohash: 'u4pruy', nickname: '', createdAt: 1, createdAtMs: 1_700_000_000_123 });
+    expect(plain.tags).toEqual([['g', 'u4pruy'], ['ms', '1700000000123'], ['client', 'heaven']]);
+    expect(plain.tags.find((t) => t[0] === 'ms')?.[1]).toMatch(/^[1-9][0-9]{0,15}$/);
     expect(plain.tags.some((t) => t[0] === 't')).toBe(false);
     expect(KINDS.ephemeral).toBe(20000);
     expect(KINDS.geohashPresence).toBe(20001);
@@ -177,8 +186,10 @@ describe('Geohash chat protocol', () => {
   });
 
   it('uses geo relay directory and closest-relay ranking', () => {
-    expect(GEO_RELAYS.length).toBeGreaterThanOrEqual(200);
-    expect(GEO_RELAYS.some((r) => r.host === 'offchain.pub:443')).toBe(true);
+    expect(GEO_RELAYS.length).toBeGreaterThanOrEqual(300);
+    expect(UPSTREAM_GEO_RELAYS.length).toBeGreaterThanOrEqual(300);
+    expect(GEO_RELAYS.some((r) => r.host === 'offchain.pub')).toBe(true);
+    expect(UPSTREAM_GEO_RELAYS.some((r) => r.host === '2-25-5-92.sslip.io')).toBe(true);
     const center = decodeGeohashCenter('u4pruy');
     expect(center).not.toBeNull();
     expect(center!.lat).toBeCloseTo(57.648, 2);
@@ -193,7 +204,50 @@ describe('Geohash chat protocol', () => {
       'wss://nostr-sweden.duckdns.org',
     ]);
     expect(closestGeoRelays('u4pruy', 1)).toHaveLength(1);
+    expect(closestGlubGeoRelays('dr5reg', 5)).toEqual([
+      'wss://relay.chatbett.de',
+      'wss://nostr.tail67ca90.ts.net',
+      'wss://relay.plebdevs.com',
+      'wss://relay2.orangesync.tech',
+      'wss://budabit.nostr1.com',
+    ]);
+    expect(closestUpstreamGeoRelays('u4pruy', 5)).toEqual([
+      'wss://relay.crovaxon.de',
+      'wss://nostr-sweden.duckdns.org',
+      'wss://blossom.circum.space',
+      'wss://nostrelay.circum.space',
+      'wss://relay.circum.space',
+    ]);
     expect(DEFAULTS.geoRelayCount).toBe(5);
     expect(DEFAULTS.geoLookbackSecs).toBe(3600);
+  });
+
+  it('publishes geohash events only to NYM-allowed near or glub-rank-safe relays', () => {
+    const pubs = geohashPublishRelays('u4pruy');
+    expect(pubs).toEqual([
+      'wss://relay.routstr.com',
+      'wss://nostr.nodesmap.com',
+      'wss://relay.95.111.207.130.sslip.io',
+      'wss://relay.crovaxon.de',
+      'wss://nostr-sweden.duckdns.org',
+      'wss://blossom.circum.space',
+      'wss://nostrelay.circum.space',
+      'wss://relay.circum.space',
+    ]);
+    // Far built-in relays are blocked by NYM's geohash origin allow-list and/or glub's rank ceiling.
+    for (const far of ['wss://relay.damus.io', 'wss://nos.lol', 'wss://relay.primal.net', 'wss://relay.nostr.band']) {
+      expect(pubs).not.toContain(far);
+    }
+    const nymAllow = new Set([...closestGeoRelays('u4pruy', 5), ...closestUpstreamGeoRelays('u4pruy', 5)]);
+    expect(pubs.some((u) => nymAllow.has(u))).toBe(true);
+    const dr5 = geohashPublishRelays('dr5reg');
+    // Covers glub's CSV-order tie-break top five and NYM's allow-list top pick while
+    // skipping the far host-tie relay armada... (rank 108 in glub's vetted ordering).
+    expect(dr5).toContain('wss://budabit.nostr1.com');
+    expect(dr5).toContain('wss://auth.nostr1.com');
+    expect(dr5).not.toContain('wss://armada.sharegap.net');
+    const dr5Allow = new Set([...closestGeoRelays('dr5reg', 5), ...closestUpstreamGeoRelays('dr5reg', 5)]);
+    expect(dr5.some((u) => dr5Allow.has(u))).toBe(true);
+    expect(geohashPublishRelays('bad!')).toEqual([]);
   });
 });

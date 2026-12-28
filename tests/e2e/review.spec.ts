@@ -86,7 +86,7 @@ test('review states: random identity, Account settings, Help focus trap, offline
   // Appearance: seven renamed monochrome schemes, each 24 distinct shades, persisted with the effects toggle.
   await openSettings(page, 'appearance');
   await expect(page.locator('.theme-option')).toHaveCount(7);
-  await expect(page.locator('.theme-option .theme-name')).toHaveText(['Aperture', 'Coldwave', 'Blade Runner', 'Matrix', 'Burning Chrome', 'Hardwired', 'Cyberpunk 2077']);
+  await expect(page.locator('.theme-option .theme-name')).toHaveText(['Aperture', 'Coldwave', 'Blade Runner', 'Matrix', 'Burning Chrome', 'Vyperpunk', 'Cyberpunk 2077']);
   const before = await page.evaluate(() => getComputedStyle(document.body).getPropertyValue('--c1').trim());
   await page.locator('.theme-option', { hasText: 'Matrix' }).click();
   await expect(page.locator('body')).toHaveAttribute('data-theme', 'matrix');

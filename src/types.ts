@@ -154,6 +154,12 @@ export interface DmMessage {
   localOnly?: boolean;
   deleted?: boolean;
   nonce?: string;
+  /** NYM shared DM message id (`x` tag) used by NYM as its reaction target. */
+  nymMessageId?: string;
+  /** Bitchat/glub embedded TLV message id (glub uses this as its message id). */
+  bitchatMessageId?: string;
+  /** Additional client ids (wrap ids, embedded/rumor ids) that may name this message in reactions. */
+  aliases?: string[];
   url: string;
   rawEvent?: Record<string, unknown>;
 }

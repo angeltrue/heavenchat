@@ -8,9 +8,9 @@ import { DEFAULTS } from '../../src/config';
 import { canExportSecret, LocalSigner, Nip07Signer, parseSecretKey, type Nip07Provider } from '../../src/signer';
 import { Nip46Signer, parseBunkerToken, createNostrConnectSession, decodeNostrConnectSecret } from '../../src/nostr/nip46';
 import { leadingZeroBitsHex, validatedDifficulty, passesPowThreshold, minePowCore, hashPowTemplate } from '../../src/nostr/powCore';
-import { buildRumor, buildWrapsForRumor, buildBitchatLegacyPeerWrap, participantForRumor, unwrapStandardWrap, unwrapLegacyWrap, wrapSeal, createSealFor, type Rumor } from '../../src/nostr/dm';
+import { buildRumor, buildWrapsForRumor, buildBitchatLegacyPeerWrap, buildBitchatLegacyControlPeerWrap, participantForRumor, unwrapStandardWrap, unwrapLegacyWrap, wrapSeal, createSealFor, type Rumor } from '../../src/nostr/dm';
 import { encryptLegacyV2ForTests, decryptLegacyV2, decryptLegacyV2WithKeys, legacyKeysForPeer } from '../../src/nostr/legacyV2';
-import { decodeBitchatEmbedded, encodeBitchatEmbedded, bitchatEmbeddedFits, parsePrivateMessageTlv, parseBitchatPacket, parseBitchatMediaMarker, bitchatMediaMarker, encryptBitchatMediaForTests, decryptBitchatMedia, bitchatMediaKind } from '../../src/nostr/embedded';
+import { decodeBitchatEmbedded, decodeBitchatEmbeddedPacket, encodeBitchatEmbedded, bitchatEmbeddedFits, parsePrivateMessageTlv, parseBitchatPacket, parseBitchatMediaMarker, bitchatMediaMarker, encryptBitchatMediaForTests, decryptBitchatMedia, bitchatMediaKind } from '../../src/nostr/embedded';
 import { base64UrlToBytes, bytesToBase64, bytesToHexString, bytesToBase64Url, randomBytes, utf8Bytes, nowSec, isPlausibleRumorTime } from '../../src/utils';
 
 function identity(): { sk: Uint8Array; pk: string; signer: LocalSigner } {
@@ -330,6 +330,24 @@ describe('NIP-17 wrapping and validation', () => {
     expect(await buildBitchatLegacyPeerWrap(buildRumor(alice.pk, 7, [['p', bob.pk]], '👍', nowSec()), alice.signer, alice.pk, bob.pk)).toBeNull();
   });
 
+  it('builds legacy compact reaction control wraps with unique TLV ids', async () => {
+    const alice = identity();
+    const bob = identity();
+    const wrap = await buildBitchatLegacyControlPeerWrap('[react:ab12cd34:🔥]', 'CTRL-1', alice.signer, alice.pk, bob.pk, nowSec());
+    expect(wrap).not.toBeNull();
+    expect(wrap!.kind).toBe(1059);
+    expect(wrap!.tags).toEqual([['p', bob.pk]]);
+    const seal = JSON.parse(decryptLegacyV2(bob.sk, wrap!.pubkey, wrap!.content));
+    expect(seal.kind).toBe(13);
+    expect(seal.pubkey).toBe(alice.pk);
+    const legacyRumor = JSON.parse(decryptLegacyV2(bob.sk, seal.pubkey, seal.content));
+    expect(legacyRumor.kind).toBe(14);
+    expect(legacyRumor.tags).toEqual([]);
+    const decoded = await decodeBitchatEmbeddedPacket(legacyRumor.content);
+    expect(decoded).toEqual({ content: '[react:ab12cd34:🔥]', messageId: 'CTRL-1' });
+    expect(await buildBitchatLegacyControlPeerWrap('x'.repeat(256), 'CTRL-2', alice.signer, alice.pk, bob.pk, nowSec())).toBeNull();
+  });
+
   it('rejects tampered wrappers, invalid tags, wrong signer binding and malformed rumors', async () => {
     const alice = identity();
     const bob = identity();
@@ -375,6 +393,9 @@ describe('NIP-17 wrapping and validation', () => {
     expect(participantForRumor(emptyTags, alice.pk)).toEqual({ peer: bob.pk, selfCopy: false });
     const withSenderP = buildRumor(bob.pk, 14, [['p', alice.pk], ['p', bob.pk]], 'hi', nowSec());
     expect(participantForRumor(withSenderP, alice.pk)).toEqual({ peer: bob.pk, selfCopy: false });
+    // Reaction rumors may carry only the target author (the sender) as p tag.
+    const authorOnly = buildRumor(bob.pk, 7, [['e', 'a'.repeat(64)], ['p', bob.pk], ['k', '1059']], '👍', nowSec());
+    expect(participantForRumor(authorOnly, alice.pk)).toEqual({ peer: bob.pk, selfCopy: false });
     const noSelfP = buildRumor(bob.pk, 14, [['p', carol.pk]], 'not for alice', nowSec());
     expect(participantForRumor(noSelfP, alice.pk)).toBeNull();
     const group = buildRumor(bob.pk, 14, [['p', alice.pk], ['p', carol.pk]], 'group', nowSec());
@@ -557,6 +578,7 @@ describe('embedded packets', () => {
   it('encodes Bitchat-compatible bitchat1 packets for Nostr DMs (plain and extended media marker)', async () => {
     const ts = 1_700_000_000_123;
     const encoded = encodeBitchatEmbedded('hello heaven', { messageId: 'mid-fixed', timestampMs: ts })!;
+    expect(await decodeBitchatEmbeddedPacket(encoded)).toEqual({ content: 'hello heaven', messageId: 'mid-fixed' });
     expect(encoded.startsWith('bitchat1:')).toBe(true);
     expect(await decodeBitchatEmbedded(encoded)).toBe('hello heaven');
     const bytes = base64UrlToBytes(encoded.slice('bitchat1:'.length))!;

@@ -12,9 +12,9 @@ import { countGraphemes, stripControlChars, utf8Bytes, utf8Len } from '../utils'
  *  - deriveGeohashIdentity() implements HMAC-SHA256(seed, geohash || uint32be(i));
  *    heaven uses one constant derivation label so the generated chat key is consistent
  *    across geohash channels (GEO_CHAT_IDENTITY_LABEL), an explicit brief override
- *  - outgoing tags: ["g", geohash], optional ["n", nickname], ["client", "heaven"];
+ *  - outgoing tags: ["g", geohash], optional ["n", nickname], ["ms", <epoch ms>], ["client", "heaven"];
  *    outbound ["t", "teleport"] is intentionally omitted (incoming teleport tags parse)
- *  - relays: five closest geo relays (see geoRelays.ts)
+ *  - relays: near vetted/upstream geo relays accepted by NYM and glub (see geoRelays.ts)
  *  - display names are `<nickname>#<last 4 hex of signing pubkey>` or `anon#<last4>`
  *  - helpers below persist public geohash chat messages locally
  */
@@ -26,6 +26,8 @@ export const GEO_CHAT_STORAGE_KEY = 'heaven:geochat:v1';
 /** Constant derivation label so the generated chat key is identical across geohash channels. */
 export const GEO_CHAT_IDENTITY_LABEL = 'heaven-geochat-v1';
 export const GEO_CHAT_HISTORY_MAX_PER_CHANNEL = 500;
+/** Public geohash chat events need at least 16 committed PoW bits for NYM's first-message filter. */
+export const GEOHASH_CHAT_MIN_POW = 16;
 
 export interface GeohashIdentity {
   secretKey: Uint8Array;
@@ -93,17 +95,24 @@ export function buildGeohashChatTemplate(opts: {
   geohash: string;
   nickname: string;
   createdAt?: number;
+  /** Millisecond ordering stamp carried as `ms`; defaults to createdAt*1000 or now. */
+  createdAtMs?: number;
   extraTags?: string[][];
 }): EventTemplate {
   const geohash = opts.geohash.trim().toLowerCase();
   const nick = normalizeNickname(opts.nickname);
+  const nowMs = Date.now();
+  const createdAt = opts.createdAt ?? Math.floor(nowMs / 1000);
+  const rawMs = opts.createdAtMs ?? (opts.createdAt !== undefined ? opts.createdAt * 1000 : nowMs);
+  const ms = Number.isFinite(rawMs) && rawMs >= 1 ? Math.floor(rawMs) : Math.max(1, nowMs);
   const tags: string[][] = [['g', geohash]];
   if (nick) tags.push(['n', nick]);
+  tags.push(['ms', String(ms)]);
   tags.push(['client', 'heaven']);
   if (opts.extraTags?.length) tags.push(...opts.extraTags);
   return {
     kind: KINDS.ephemeral,
-    created_at: opts.createdAt ?? Math.floor(Date.now() / 1000),
+    created_at: createdAt,
     tags,
     content: opts.content,
   };

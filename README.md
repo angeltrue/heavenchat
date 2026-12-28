@@ -52,13 +52,13 @@ Pass `--host 0.0.0.0` to `./start.sh` to expose the dev server on your network.
 
 ## Features
 
-- **Home:** live all-geohash feed from 55 built-in relays plus 210 bundled geo relays (234 unique URLs), with a bounded overflow backlog so bursts do not drop live messages, bounded 3-day local history, a 300-row DOM cap, and highlighted own messages.
-- **Geohash chat:** kind-20000/20001 events on the 15 closest geo relays plus built-ins; replies, NIP-25 and compact `[react:<id8>:<emoji>]` reactions, mentions, clickable `#geohash` links, users roster, click-to-load media, and `[show]`/`[hide]` expansion for long messages (>300 chars) across Home, chat, Notes and DMs.
+- **Home:** live all-geohash feed from 55 built-in relays plus 210 bundled top-five-eligible geo relays (234 unique URLs), with a bounded overflow backlog so bursts do not drop live messages, bounded 3-day local history, a 300-row DOM cap, and highlighted own messages.
+- **Geohash chat:** kind-20000/20001 events subscribed on near vetted/upstream geo relays plus built-ins; chat and reactions publish only to the near vetted/upstream set accepted by NYM and glub, with an `ms` stamp and at least 16-bit worker-mined PoW; replies, NIP-25 and compact `[react:<id8>:<emoji>]` reactions, mentions, clickable `#geohash` links, users roster, click-to-load media, and `[show]`/`[hide]` expansion for long messages (>300 chars) across Home, chat, Notes and DMs.
 - **Notes:** separate read-only kind-1 browser across all geohashes or a single channel.
-- **DMs:** NIP-17 encrypted messages with kind-10050/NIP-65 relay discovery, Bitchat/glub dual-format compatibility, click-to-load media, and historical replay that stays read.
+- **DMs:** NIP-17 encrypted messages with kind-10050/NIP-65 relay discovery, Bitchat/glub dual-format compatibility, interoperable DM reactions (standard NIP-17 kind-7 plus compact Bitchat/glub controls), click-to-load media, and historical replay that stays read.
 - **Identity and signers:** remembered random `angelNNNN` key, local key import/export, NIP-07 extension, and lazy NIP-46 remote signer.
 - **Media:** metadata-stripped JPEG uploads to standard public Blossom URLs with NIP-92 `imeta` tags (displayed by other clients), click-to-load inbound/Bitchat media, public profile picture upload, and a **hide** control to unload previews again.
-- **Filters and appearance:** word filter, blocked users, NIP-13 proof-of-work (worker-mined outgoing geohash chat, reactions and DM wraps, incoming minimums), seven monochrome 24-shade schemes (default **Aperture** amber), and a scanlines/glow toggle.
+- **Filters and appearance:** word filter, blocked users, NIP-13 proof-of-work (worker-mined outgoing geohash chat/reactions at ≥16 bits and DM wraps, incoming minimums), seven monochrome 24-shade schemes (default **Aperture** amber), and a scanlines/glow toggle.
 - **Privacy:** a Privacy settings tab with **Hide timestamps** (hides message times, DM list times, day separators and timestamp screen-reader labels locally) and **Hide filtered messages** (omits word-filtered message rows entirely instead of showing placeholders); both persist locally while leaving protocol events unchanged.
 - **Vim-style shell:** NORMAL/INSERT/COMMAND modes, footer-only navigation, `:` commands, message menu, and panic wipe (`Ctrl+Shift+X`, `ZQ`, `:panic`).
 

@@ -53,7 +53,9 @@ import {
   parsePubkeyInput,
   parseSettings,
   pubkeyToNpub,
+  randomBytes,
   randomInt,
+  bytesToHexString,
   safeClipboardCopy,
   safeJsonParse,
   shortNpub,
@@ -79,12 +81,13 @@ import {
   validateReactionContent,
 } from './nostr/validate';
 import { RelayPool, type PoolSub } from './nostr/relayPool';
-import { allGeoRelayUrls, closestGeoRelays, ensureGeoRelays } from './nostr/geoRelaysLazy';
+import { allGeoRelayUrls, channelGeoRelays, closestGeoRelays, ensureGeoRelays, geohashPublishRelays } from './nostr/geoRelaysLazy';
 import {
   buildGeohashChatTemplate,
   formatLastActive,
   GEO_CHAT_RETENTION_SECS,
   GEO_CHAT_STORAGE_KEY,
+  GEOHASH_CHAT_MIN_POW,
   geohashDisplayName,
   geohashTagsOf,
   nicknameFromTags,
@@ -96,7 +99,7 @@ import {
   type StoredChatMessage,
 } from './nostr/geohashChat';
 import { passesPowThreshold, minePowTag, MiningCancelledError } from './nostr/powCore';
-import type { BuiltWraps, Rumor } from './nostr/dm';
+import type { BuiltWraps, DmReactionStore, Rumor } from './nostr/dm';
 import { extractMedia, isStandaloneMediaMarker, mediaTypeLabel, type MediaAttachment } from './nostr/media';
 import {
   canExportSecret,
@@ -384,7 +387,6 @@ interface DmRuntime {
   queue: { raw: unknown; historical: boolean }[];
   seenWraps: Set<string>;
   processedRumors: Set<string>;
-  pendingReactions: Map<string, { sender: string; content: string; reactionId: string }[]>;
   active: number;
   loading: boolean;
   backfillDone: boolean;
@@ -526,6 +528,7 @@ export class App {
   private homeReactionFlushed = false;
 
   private dmModulePromise: Promise<typeof import('./nostr/dm')> | null = null;
+  private dmReactions: DmReactionStore | null = null;
   private dm: DmRuntime = {
     convs: new Map(),
     activePeer: null,
@@ -533,7 +536,6 @@ export class App {
     queue: [],
     seenWraps: new Set(),
     processedRumors: new Set(),
-    pendingReactions: new Map(),
     active: 0,
     loading: false,
     backfillDone: false,
@@ -1411,7 +1413,6 @@ export class App {
       queue: [],
       seenWraps: new Set(),
       processedRumors: new Set(),
-      pendingReactions: new Map(),
       active: 0,
       loading: false,
       backfillDone: false,
@@ -1419,6 +1420,7 @@ export class App {
       newDmInput: '',
       viewPos: new Map(),
     };
+    this.dmReactions?.reset();
     this.dmDuplicateCount = 0;
     this.recipientInboxCache.clear();
     this.inboxRelays = [];
@@ -2611,7 +2613,7 @@ export class App {
       order: [],
       loading: true,
       loaded: false,
-      relays: [...new Set([...closestGeoRelays(geohash, DEFAULTS.geoChannelRelays), ...this.settings.relays])],
+      relays: channelGeoRelays(geohash, this.settings.relays),
       reactions: this.geoReactions,
       reactionTargetSubs: [],
       reactionTargetSubscribed: new Set(),
@@ -4046,9 +4048,10 @@ export class App {
   private async signPublicEvent(
     template: { kind: number; created_at: number; tags: string[][]; content: string },
     failMessage: string,
+    minPowBits = 0,
   ): Promise<Event> {
     if (!this.auth) throw new Error('No session');
-    const powBits = this.settings.pow.publicMine;
+    const powBits = Math.max(this.settings.pow.publicMine, minPowBits);
     let tags = template.tags;
     if (powBits > 0) {
       const handle = minePowTag({ pubkey: this.auth.pubkey, ...template }, powBits);
@@ -4066,7 +4069,7 @@ export class App {
   }
 
   private async signGeohashChatEvent(template: ReturnType<typeof buildGeohashChatTemplate>): Promise<Event> {
-    return this.signPublicEvent(template, 'Proof-of-work mining failed for the geohash message.');
+    return this.signPublicEvent(template, 'Proof-of-work mining failed for the geohash message.', GEOHASH_CHAT_MIN_POW);
   }
 
   /** Send a kind-20000 message to any geohash without joining; logged to Home immediately. */
@@ -4079,7 +4082,6 @@ export class App {
     if (Array.from(text).length > 16_000 || utf8Len(text) > 64_000) return 'Message is too long (max 16,000 characters).';
     const ownPubkey = this.auth.pubkey;
     const nickname = this.ownBaseName();
-    const createdAt = nowSec();
     let event: Event;
     try {
       event = await this.signGeohashChatEvent(
@@ -4087,7 +4089,6 @@ export class App {
           content: text,
           geohash: g,
           nickname: nickname === 'anon' ? '' : nickname,
-          createdAt,
           extraTags: opts.extraTags,
         }),
       );
@@ -4097,7 +4098,7 @@ export class App {
     const msg: ChatMessage = {
       id: event.id,
       pubkey: ownPubkey,
-      created_at: createdAt,
+      created_at: event.created_at,
       content: event.content,
       nickname: nickname === 'anon' ? undefined : nickname,
       fromMe: true,
@@ -4110,7 +4111,7 @@ export class App {
       chat.seenRaw.add(event.id);
       const added = this.insertChatMessage(chat, msg);
       if (added) {
-        this.recordGeoParticipant(chat, ownPubkey, msg.nickname, createdAt);
+        this.recordGeoParticipant(chat, ownPubkey, msg.nickname, msg.created_at);
         if (chat.loaded) this.scheduleChatReactionTargets(chat);
         if (chat.loading || chat.messages.size === 1) this.renderChatView(chat, { restore: false });
         else if (added.atEnd && !added.trimmed) this.appendChatRowLive(chat, msg);
@@ -4121,7 +4122,7 @@ export class App {
       this.rememberStoredChat(g, msg);
     }
     await ensureGeoRelays();
-    const relays = [...new Set([...closestGeoRelays(g, DEFAULTS.geoChannelRelays), ...this.settings.relays])];
+    const relays = geohashPublishRelays(g);
     const session = this.session;
     const chatRef = chat && chat.geohash === g ? chat : null;
     void this.pool
@@ -4161,7 +4162,6 @@ export class App {
       if (sender && snippet) wireText = `> @${sender}: ${snippet}\n${text}`;
     }
     if (Array.from(wireText).length > 16_000 || utf8Len(wireText) > 64_000) return 'Message is too long (max 16,000 characters).';
-    const createdAt = nowSec();
     let event: Event;
     try {
       event = await this.signGeohashChatEvent(
@@ -4169,7 +4169,6 @@ export class App {
           content: wireText,
           geohash: chat.geohash,
           nickname: nickname === 'anon' ? '' : nickname,
-          createdAt,
         }),
       );
     } catch {
@@ -4179,7 +4178,7 @@ export class App {
     const msg: ChatMessage = {
       id: event.id,
       pubkey: ownPubkey,
-      created_at: createdAt,
+      created_at: event.created_at,
       content: event.content,
       nickname: nickname === 'anon' ? undefined : nickname,
       fromMe: true,
@@ -4188,7 +4187,7 @@ export class App {
     };
     const added = this.insertChatMessage(chat, msg);
     if (added) {
-      this.recordGeoParticipant(chat, ownPubkey, msg.nickname, createdAt);
+      this.recordGeoParticipant(chat, ownPubkey, msg.nickname, msg.created_at);
       if (chat.loaded) this.scheduleChatReactionTargets(chat);
       if (this.view === 'channel' && this.channelChat === chat) {
         if (chat.loading || chat.messages.size === 1) this.renderChatView(chat, { restore: false });
@@ -4199,7 +4198,12 @@ export class App {
     }
     const session = this.session;
     const chatRef = chat;
-    const publishRelays = [...new Set([...chat.relays, ...this.settings.relays])];
+    const publishRelays = geohashPublishRelays(chat.geohash);
+    if (!publishRelays.length) {
+      msg.delivery = 'failed';
+      this.updateChatStatusDom(chat, event.id);
+      return 'No geohash relays are available for this channel.';
+    }
     void this.pool
       .publish(publishRelays, event)
       .then((results) => {
@@ -4629,7 +4633,7 @@ export class App {
     }
     this.homeReactionFlushed = true;
     const relays = new Set<string>(this.settings.relays);
-    for (const [, gh] of pending) for (const r of closestGeoRelays(gh, DEFAULTS.geoRelayCount)) relays.add(r);
+    for (const [, gh] of pending) for (const r of geohashPublishRelays(gh)) relays.add(r);
     const targets = new Set(pending.map(([id]) => id));
     this.homeReactionSubs.push(
       pool.subscribe(
@@ -4792,7 +4796,6 @@ export class App {
           content: controlText,
           geohash: target.geohash,
           nickname: nick === 'anon' ? '' : nick,
-          createdAt: nowSec(),
         }),
       );
     } catch {
@@ -4891,7 +4894,11 @@ export class App {
     const existingId = info.byContent.get(content)?.get(own);
     this.reactionPending.add(pendingKey);
     try {
-      const relays = chat ? chat.relays : await this.geoPublishRelays(target.geohash);
+      const relays = await this.geoPublishRelays(target.geohash);
+      if (!relays.length) {
+        this.showToast('No geohash relays are available for this channel.', 'error');
+        return;
+      }
       if (existingId) {
         this.removeReactionById(info, existingId);
         this.updateReactionDom(target.id);
@@ -4903,6 +4910,7 @@ export class App {
             content: '',
           },
           'Proof-of-work mining failed for the reaction deletion.',
+          GEOHASH_CHAT_MIN_POW,
         );
         void this.pool.publish(relays, del).catch(() => undefined);
         // Compact-control clients toggle reactions by receiving the same [react:target:emoji] control again.
@@ -4924,6 +4932,7 @@ export class App {
             content,
           },
           'Proof-of-work mining failed for the reaction.',
+          GEOHASH_CHAT_MIN_POW,
         );
         const controlEv = await this.buildGeoReactionControl(target, content);
         this.addReactionToInfo(info, content, own, ev.id);
@@ -4952,7 +4961,7 @@ export class App {
 
   private async geoPublishRelays(geohash: string): Promise<string[]> {
     await ensureGeoRelays();
-    return [...new Set([...closestGeoRelays(geohash, DEFAULTS.geoChannelRelays), ...this.settings.relays])];
+    return geohashPublishRelays(geohash);
   }
 
   private validatePublicReactionRaw(raw: unknown): { event: Event; targetId: string; content: string } | null {
@@ -5929,7 +5938,15 @@ export class App {
   }
 
   private loadDmModule(): Promise<typeof import('./nostr/dm')> {
-    return (this.dmModulePromise ??= import('./nostr/dm'));
+    return (this.dmModulePromise ??= import('./nostr/dm').then((m) => {
+      if (!this.dmReactions) {
+        this.dmReactions = new m.DmReactionStore((peer, msg, sender, active) => {
+          if (active) this.ensureProfiles([sender]);
+          if (this.view === 'dms' && this.dm.activePeer === peer) this.updateReactionDom(msg.id);
+        });
+      }
+      return m;
+    }));
   }
 
   private async processDmWrap(raw: unknown, session: number, historical = false): Promise<void> {
@@ -5972,13 +5989,17 @@ export class App {
         const part = dm.participantForRumor(rumor, me);
         if (!part || this.blocked.has(part.peer)) return;
         if (!isPlausibleRumorTime(rumor.created_at)) return;
-        let content = rumor.content;
-        if (content.startsWith('bitchat1:')) {
-          const decoded = await (await import('./nostr/embedded')).decodeBitchatEmbedded(content);
-          if (decoded === null) return;
-          content = decoded;
-        }
+        const decoded = await dm.decodeEmbeddedDmPayload(rumor.content);
+        if (!decoded) return;
         if (session !== this.session) return;
+        const control = parseReactionControl(decoded.content);
+        if (control) {
+          // Compact reaction controls are never displayed as messages and do not notify.
+          if (rumor.pubkey === me) return;
+          this.dmReactions?.applyCompact(this.dm.convs.get(part.peer), part.peer, control.target, control.emoji, rumor.pubkey, wrap.id, rumor.created_at);
+          return;
+        }
+        const content = decoded.content;
         if (utf8Len(content) > DEFAULTS.maxDmReceiveBytes || !content.trim()) return;
         if (!this.rememberRumor(rumor.id)) return;
         const reply = extractReplyRef(rumor.tags);
@@ -5992,6 +6013,8 @@ export class App {
           content,
           replyTo: reply.eId ? { id: reply.eId } : undefined,
           rawEvent: rumor as unknown as Record<string, unknown>,
+          bitchatMessageId: decoded.messageId,
+          aliases: [wrap.id, rumor.id, decoded.messageId].filter((x): x is string => !!x),
         });
         return;
       }
@@ -6010,16 +6033,22 @@ export class App {
       if (!part || this.blocked.has(part.peer)) return;
 
       if (rumor.kind === KINDS.dm) {
-        let content = rumor.content;
-        if (content.startsWith('bitchat1:')) {
-          const decoded = await (await import('./nostr/embedded')).decodeBitchatEmbedded(content);
-          if (decoded === null) return;
-          content = decoded;
-        }
+        const decoded = await dm.decodeEmbeddedDmPayload(rumor.content);
+        if (!decoded) return;
         if (session !== this.session) return;
+        const xTag = rumor.tags.find((t) => t[0] === 'x' && typeof t[1] === 'string' && t[1].length > 0 && t[1].length <= 128)?.[1];
+        const midTag = rumor.tags.find((t) => t[0] === 'bitchat-mid' && typeof t[1] === 'string' && t[1].length > 0 && t[1].length <= 128)?.[1];
+        const control = parseReactionControl(decoded.content);
+        if (control) {
+          if (rumor.pubkey === me) return;
+          this.dmReactions?.applyCompact(this.dm.convs.get(part.peer), part.peer, control.target, control.emoji, rumor.pubkey, wrap.id, rumor.created_at);
+          return;
+        }
+        const content = decoded.content;
         if (utf8Len(content) > DEFAULTS.maxDmReceiveBytes || !content.trim()) return;
         if (!this.rememberRumor(rumor.id)) return;
         const reply = extractReplyRef(rumor.tags);
+        const aliases = [wrap.id, rumor.id, xTag, midTag, decoded.messageId].filter((x): x is string => !!x);
         this.ingestDmText({
           id: rumor.id,
           peer: part.peer,
@@ -6030,6 +6059,9 @@ export class App {
           content,
           replyTo: reply.eId ? { id: reply.eId } : undefined,
           rawEvent: rumor as unknown as Record<string, unknown>,
+          nymMessageId: xTag,
+          bitchatMessageId: decoded.messageId,
+          aliases,
         });
         return;
       }
@@ -6039,10 +6071,14 @@ export class App {
         if (!hasP) return;
         const content = normalizeIncomingReactionContent(rumor.content);
         if (!content) return;
-        const targetId = lastETag(rumor.tags);
+        const targets = rumor.tags
+          .filter((t) => t[0] === 'e' && typeof t[1] === 'string' && t[1].length > 0 && t[1].length <= 128)
+          .map((t) => t[1]!);
+        const targetId = targets[targets.length - 1];
         if (!targetId) return;
         if (!this.rememberRumor(rumor.id)) return;
-        this.applyIncomingDmReaction(part.peer, targetId, content, rumor.pubkey, rumor.id);
+        const action = rumor.tags.some((t) => t[0] === 'action' && t[1] === 'remove') ? 'remove' : 'add';
+        this.dmReactions?.applyStandard(this.dm.convs.get(part.peer), part.peer, targetId, content, rumor.pubkey, rumor.id, action, rumor.created_at);
         return;
       }
 
@@ -6050,58 +6086,37 @@ export class App {
       const targetId = lastETag(rumor.tags);
       if (!targetId) return;
       if (!this.rememberRumor(rumor.id)) return;
-      this.removeIncomingDmReaction(part.peer, targetId, rumor.pubkey);
+      this.dmReactions?.removeByReactionId(part.peer, targetId, rumor.pubkey, this.dm.convs.get(part.peer));
     } catch {
       // Malformed/unsupported/unauthenticated DMs are dropped quietly; nothing is displayed.
     }
   }
 
-  private applyIncomingDmReaction(peer: string, targetId: string, content: string, sender: string, reactionId: string): void {
-    const conv = this.dm.convs.get(peer);
-    const msg = conv?.messages.get(targetId);
-    if (!conv || !msg) {
-      const key = `${peer}:${targetId}`;
-      const list = this.dm.pendingReactions.get(key) ?? [];
-      if (this.dm.pendingReactions.size > DEFAULTS.maxPendingReactions && !this.dm.pendingReactions.has(key)) return;
-      if (list.length >= DEFAULTS.maxReactionsPerMessage) return;
-      list.push({ sender, content, reactionId });
-      this.dm.pendingReactions.set(key, list);
+  private ingestDmText(p: {
+    id: string;
+    peer: string;
+    sender: string;
+    fromMe: boolean;
+    created_at: number;
+    content: string;
+    replyTo?: ReplyRef;
+    rawEvent?: Record<string, unknown>;
+    historical?: boolean;
+    nymMessageId?: string;
+    bitchatMessageId?: string;
+    aliases?: string[];
+  }): void {
+    const store = this.dmReactions;
+    if (!store) return;
+    const conv = this.ensureConversation(p.peer);
+    const aliasList = [p.id, p.nymMessageId, p.bitchatMessageId, ...(p.aliases ?? [])].filter((x): x is string => !!x);
+    const existing = store.findExistingForText(conv, p, aliasList);
+    if (existing) {
+      store.mergeAliases(existing, aliasList, p.nymMessageId, p.bitchatMessageId);
+      store.resolveForMessage(p.peer, existing);
+      if (this.view === 'dms' && this.dm.activePeer === p.peer) this.updateReactionDom(existing.id);
       return;
     }
-    if (this.addReactionToInfo(msg.reactions, content, sender, reactionId)) {
-      this.ensureProfiles([sender]);
-      if (this.view === 'dms' && this.dm.activePeer === peer) this.updateReactionDom(targetId);
-    }
-  }
-
-  private applyPendingDmReactions(peer: string, msg: DmMessage): void {
-    const key = `${peer}:${msg.id}`;
-    const list = this.dm.pendingReactions.get(key);
-    if (!list) return;
-    this.dm.pendingReactions.delete(key);
-    for (const r of list) this.addReactionToInfo(msg.reactions, r.content, r.sender, r.reactionId);
-  }
-
-  private removeIncomingDmReaction(peer: string, reactionId: string, sender: string): void {
-    const conv = this.dm.convs.get(peer);
-    if (!conv) return;
-    for (const msg of conv.messages.values()) {
-      for (const [content, map] of msg.reactions.byContent) {
-        if (map.get(sender) === reactionId) {
-          map.delete(sender);
-          msg.reactions.eventIds.delete(reactionId);
-          if (map.size === 0) msg.reactions.byContent.delete(content);
-          if (this.view === 'dms' && this.dm.activePeer === peer) this.updateReactionDom(msg.id);
-          return;
-        }
-      }
-    }
-  }
-
-  private ingestDmText(p: { id: string; peer: string; sender: string; fromMe: boolean; created_at: number; content: string; replyTo?: ReplyRef; rawEvent?: Record<string, unknown>; historical?: boolean }): void {
-    const conv = this.ensureConversation(p.peer);
-    const existing = conv.messages.get(p.id);
-    if (existing) return;
     const msg: DmMessage = {
       id: p.id,
       peer: p.peer,
@@ -6115,8 +6130,11 @@ export class App {
       status: 'sent',
       url: '',
       rawEvent: p.rawEvent,
+      ...(p.nymMessageId ? { nymMessageId: p.nymMessageId } : {}),
+      ...(p.bitchatMessageId ? { bitchatMessageId: p.bitchatMessageId } : {}),
+      ...(aliasList.length > 1 ? { aliases: [...new Set(aliasList.filter((a) => a !== p.id))] } : {}),
     };
-    this.applyPendingDmReactions(p.peer, msg);
+    store.resolveForMessage(p.peer, msg);
     this.insertDmMessageSorted(conv, msg);
     this.ensureProfiles([p.sender]);
     const historical = !!p.historical;
@@ -6798,25 +6816,32 @@ export class App {
     this.updateReactionDom(msg.id);
     try {
       const dm = await this.loadDmModule();
-      const ownId = this.ownReactionId(msg.reactions, content);
-      if (ownId) {
-        const rumor = dm.buildRumor(this.auth.pubkey, KINDS.delete, [['e', ownId], ['p', msg.peer], ['client', 'heaven']], '', nowSec());
-        const res = await this.deliverRumorNow(rumor, msg.peer);
-        if (!res.ok) {
-          this.showToast(`Could not remove reaction: ${res.detail}`, 'error');
-          return;
-        }
-        this.removeReactionById(msg.reactions, ownId);
-        this.rememberRumor(rumor.id);
-      } else {
-        const rumor = dm.buildRumor(this.auth.pubkey, KINDS.reaction, [['e', msg.id], ['p', msg.peer], ['k', String(KINDS.dm)], ['client', 'heaven']], valid, nowSec());
-        const res = await this.deliverRumorNow(rumor, msg.peer);
-        if (!res.ok) {
-          this.showToast(`Could not send reaction: ${res.detail}`, 'error');
-          return;
-        }
-        this.addReactionToInfo(msg.reactions, valid, this.auth.pubkey, rumor.id);
-        this.rememberRumor(rumor.id);
+      const own = this.auth.pubkey;
+      const ownId = this.ownReactionId(msg.reactions, valid);
+      const removing = !!ownId;
+      const plan = dm.dmReactionPlan(this.dm.convs.get(msg.peer), msg, valid);
+      // Longer custom reactions cannot fit Bitchat's 4-grapheme compact control; the
+      // standard NIP-17 kind-7 reaction still goes out for standard/NYM clients.
+      const compact = plan.compactAllowed && parseReactionControl(plan.compactText)
+        ? { text: plan.compactText, messageId: dm.randomUuidUpper() }
+        : undefined;
+      let now = nowSec();
+      const ownLower = own.toLowerCase();
+      const prevTs = this.dmReactions?.standardTimestamp(msg, ownLower, valid);
+      if (prevTs !== undefined && now <= prevTs) now = prevTs + 1;
+      const reactionRumor = dm.buildDmReactionRumor(own, plan.target, msg.sender, valid, removing, now);
+      const res = await this.deliverRumorNow(reactionRumor, msg.peer, this.settings.pow.dmMine, 2, compact);
+      if (!res.ok) {
+        this.showToast(`${removing ? 'Could not remove' : 'Could not send'} reaction: ${res.detail}`, 'error');
+        return;
+      }
+      this.rememberRumor(reactionRumor.id);
+      this.dmReactions?.applyOwnReaction(msg.peer, msg, ownLower, valid, !removing, reactionRumor.id, now);
+      if (removing) {
+        // Older heaven clients only understand NIP-17 kind-5 reaction deletion.
+        const delRumor = dm.buildDmReactionDeleteRumor(own, ownId, msg.peer, now);
+        this.rememberRumor(delRumor.id);
+        void this.deliverRumorNow(delRumor, msg.peer).catch(() => undefined);
       }
     } catch {
       this.showToast('Could not update reaction.', 'error');
@@ -6826,8 +6851,14 @@ export class App {
     }
   }
 
-  /** Build wraps and deliver a rumor; resolves when peer wrap is accepted or failed. Used for reactions and control rumors. */
-  private async deliverRumorNow(rumor: Rumor, peer: string, powBits = this.settings.pow.dmMine, maxAttempts = 2): Promise<PublishSummary> {
+  /** Build wraps and deliver a rumor; resolves when a peer format is accepted or failed. Used for reactions and control rumors. */
+  private async deliverRumorNow(
+    rumor: Rumor,
+    peer: string,
+    powBits = this.settings.pow.dmMine,
+    maxAttempts = 2,
+    compact?: { text: string; messageId: string },
+  ): Promise<PublishSummary> {
     if (!this.auth || !this.pool) return { ok: false, accepted: 0, total: 0, detail: 'no session', results: [] };
     const inbox = await this.resolveRecipientInbox(peer);
     if (!inbox.relays.length) return { ok: false, accepted: 0, total: 0, detail: 'no relays available', results: [] };
@@ -6841,10 +6872,22 @@ export class App {
     } catch (err) {
       return { ok: false, accepted: 0, total: inbox.relays.length, detail: err instanceof Error && err.message ? err.message : 'could not encrypt', results: [] };
     }
-    const summary = await this.publishReliableAwait(peerWrap, inbox.relays, maxAttempts);
+    let legacyWrap: Event | null = null;
+    if (compact) {
+      try {
+        const dm = await this.loadDmModule();
+        legacyWrap = await dm.buildBitchatLegacyControlPeerWrap(compact.text, compact.messageId, this.auth.signer, this.auth.pubkey, peer, rumor.created_at);
+      } catch {
+        legacyWrap = null;
+      }
+    }
+    const tasks: Promise<PublishSummary>[] = [this.publishReliableAwait(peerWrap, inbox.relays, maxAttempts)];
+    if (legacyWrap) tasks.push(this.publishReliableAwait(legacyWrap, inbox.relays, maxAttempts));
+    const summaries = await Promise.all(tasks);
+    const summary = summaries.find((r) => r.ok) ?? summaries[0]!;
     if (summary.ok) {
       const own = this.inboxRelays;
-      if (own.length) {
+      if (own.length && this.pool) {
         const selfPub = new RetryPublisher(this.pool, own, selfWrap, { maxAttempts: 2 });
         this.addTracker(selfPub);
         selfPub.start();
@@ -6870,7 +6913,8 @@ export class App {
     if (!content.trim()) return 'Write a message first.';
     if (utf8Len(content) > DEFAULTS.maxDmContentBytes) return 'Message is too long for a DM (max 8 KB UTF-8).';
     const conv = this.ensureConversation(peer);
-    const tags: string[][] = [['p', peer]];
+    const sharedId = bytesToHexString(randomBytes(32));
+    const tags: string[][] = [['p', peer], ['x', sharedId]];
     if (replyId) tags.push(['e', replyId]);
     if (extraTags?.length) tags.push(...extraTags);
     tags.push(['client', 'heaven']);
@@ -6900,9 +6944,12 @@ export class App {
       statusDetail: 'preparing...',
       url: '',
       rawEvent: rumor as unknown as Record<string, unknown>,
+      nymMessageId: sharedId,
+      bitchatMessageId: sharedId,
+      aliases: [sharedId],
     };
     this.insertDmMessageSorted(conv, msg);
-    this.applyPendingDmReactions(peer, msg);
+    this.dmReactions?.resolveForMessage(peer, msg);
     if (this.view === 'dms' && this.dm.activePeer === peer) {
       this.appendDmLocalRow(peer, msg);
     }
@@ -6983,10 +7030,14 @@ export class App {
       return;
     }
     if (!alive()) return;
+    this.dmReactions?.addAliases(msg, [wraps.peerWrap.id, wraps.selfWrap.id]);
     let legacyWrap: Event | null = null;
     try {
       const dm = await this.loadDmModule();
-      legacyWrap = await dm.buildBitchatLegacyPeerWrap(rumor, this.auth.signer, this.auth.pubkey, peer);
+      legacyWrap = await dm.buildBitchatLegacyPeerWrap(rumor, this.auth.signer, this.auth.pubkey, peer, {
+        messageId: msg.nymMessageId ?? rumor.id,
+      });
+      if (legacyWrap) this.dmReactions?.addAliases(msg, [legacyWrap.id]);
     } catch {
       legacyWrap = null;
     }
