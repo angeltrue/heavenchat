@@ -214,6 +214,20 @@ test('Notes browser: profile viewer, consolidated username, block/unblock, word 
   await filtered.getByRole('button', { name: /reveal/i }).click();
   await expect(page.locator('.feed-scroll .msg', { hasText: 'The fog is thick today' })).toBeVisible();
 
+  // Privacy: Hide filtered messages removes matching rows completely (even previously revealed ones).
+  await openSettings(page, 'privacy');
+  const hideFiltered = page.locator('#hide-filtered');
+  await expect(hideFiltered).not.toBeChecked();
+  await hideFiltered.check();
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('heaven:settings:v1') || '{}').hideFiltered)).toBe(true);
+  await page.locator('.overlay-close').click();
+  await expect(page.locator('.feed-scroll .msg', { hasText: 'The fog is thick today' })).toHaveCount(0);
+  await expect(page.locator('.feed-scroll .msg-filtered')).toHaveCount(0);
+  await openSettings(page, 'privacy');
+  await hideFiltered.uncheck();
+  await page.locator('.overlay-close').click();
+  await expect(page.locator('.feed-scroll .msg', { hasText: 'The fog is thick today' })).toBeVisible();
+
   // Proof of work lives in Filters: outgoing bits + restored incoming minimums, persisted in the clean schema.
   await openSettings(page, 'filters');
   await openFold(page, 'pow');
@@ -231,7 +245,7 @@ test('Notes browser: profile viewer, consolidated username, block/unblock, word 
   await expect(page.locator('.pow-form .form-msg')).toContainText('8 bits');
   await expect(page.locator('.pow-form .form-msg')).toContainText('4 bits');
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem('heaven:settings:v1') || '{}'))).toEqual({
-    powBits: 14, powPublicMin: 8, powDmMin: 4, effects: true, theme: 'neuromancer', hideTimestamps: false,
+    powBits: 14, powPublicMin: 8, powDmMin: 4, effects: true, theme: 'neuromancer', hideTimestamps: false, hideFiltered: false,
   });
   await dismissToast(page);
   await page.waitForTimeout(120);
@@ -268,6 +282,20 @@ test('Notes browser: profile viewer, consolidated username, block/unblock, word 
   await pushEvent(page, makeEvent(seed.identities.bob, 20000, [['g', 'extrzq'], ['n', 'bob']], 'unfiltered again', now + 3));
   await expect(page.locator('.chat-msg', { hasText: 'unfiltered again' })).toBeVisible({ timeout: 8000 });
   await dismissToast(page);
+
+  // Blocking from a channel stores the known username; reload restores it and fetches the blocked profile.
+  await runCommand(page, `block ${seed.identities.bob.npub}`);
+  await expect(page.locator('.toast')).toContainText(`Blocked @bob#${suffix(seed.identities.bob.pk)}`);
+  await dismissToast(page);
+  const storedBlocked = await page.evaluate(() => JSON.parse(localStorage.getItem('heaven:blocked:v1') || '[]'));
+  expect(storedBlocked).toEqual(expect.arrayContaining([expect.objectContaining({ pubkey: seed.identities.bob.pk, name: 'bob' })]));
+  await page.reload();
+  await expect(page.locator('.app-shell')).toBeVisible({ timeout: 10_000 });
+  await openSettings(page, 'filters');
+  await openFold(page, 'blocked');
+  await expect(page.locator('.blocked-list')).toContainText(`Bob#${suffix(seed.identities.bob.pk)}`, { timeout: 10_000 });
+  await expect(page.locator('.blocked-list .setting-sub')).toContainText(seed.identities.bob.npub.slice(0, 10));
+  await page.locator('.overlay-close').click();
 });
 
 test('NIP-17 DMs: seeded inbound, 12-bit PoW wraps, reply, encrypted reaction, :hug, :msg to any npub and new DM validation', async ({ page }, testInfo) => {
@@ -358,6 +386,21 @@ test('NIP-17 DMs: seeded inbound, 12-bit PoW wraps, reply, encrypted reaction, :
   await page.locator('.new-dm-form').getByRole('button', { name: /^cancel$/i }).click();
   await page.waitForTimeout(160);
   await page.screenshot({ path: 'test-results/screens/desktop-dms.png' });
+
+  // Privacy > Hide filtered messages removes matching DM rows completely instead of showing a placeholder.
+  await openSettings(page, 'filters');
+  await openFold(page, 'words');
+  await page.locator('.words-input').fill('DM from heaven');
+  await page.locator('.word-form').getByRole('button', { name: /save words/i }).click();
+  await expect(page.locator('.word-filter-block .form-msg')).toContainText('Saved 1 term');
+  await page.locator('.overlay-close').click();
+  await openSettings(page, 'privacy');
+  await page.locator('#hide-filtered').check();
+  await page.locator('.overlay-close').click();
+  await page.locator('.dm-item', { hasText: 'Bob' }).click();
+  await expect(page.locator('.dm-thread-pane')).toContainText('Loud and clear');
+  await expect(page.locator('.dm-thread-pane .msg', { hasText: 'DM from heaven' })).toHaveCount(0);
+  await expect(page.locator('.dm-thread-pane .msg-filtered')).toHaveCount(0);
 });
 
 test('Home all-messages feed, Notes scroll restore and folder separation between chat and notes', async ({ page }, testInfo) => {

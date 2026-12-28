@@ -5,7 +5,7 @@ import { unwrapEvent as unwrapNip17Event } from 'nostr-tools/nip17';
 import { verifyEvent } from 'nostr-tools/pure';
 import { buildSeed, makeEvent, makeDmWrap, profileEvent, unwrapDmWrap, unwrapLegacyDmWrap } from './seed';
 import { connectionList, installFakeRelay, publishedEvents, publishedOn, pushEvent, seedRelayOnly } from './fake-relay';
-import { bootFresh, dismissToast, enterInsert, joinChannel, openMessageMenu, openSettings, switchIdentity } from './helpers';
+import { bootFresh, dismissToast, enterInsert, joinChannel, openFold, openMessageMenu, openSettings, switchIdentity } from './helpers';
 import { decodeBitchatEmbedded, encodeBitchatEmbedded, parseBitchatMediaMarker, parseBitchatPacket } from '../../src/nostr/embedded';
 import { base64UrlToBytes } from '../../src/utils';
 import { validatedDifficulty } from '../../src/nostr/powCore';
@@ -411,6 +411,16 @@ test('Chat mentions with spaces/symbols, replies, NIP-25 reactions, generic * ac
   await expect(meRow.locator('.msg-text')).toHaveText('* Tester glides through neon rain *');
   await runCommand(page, `hug ${seed.identities.bob.npub}`);
   await expect.poll(async () => (await publishedEvents(page)).some((e: any) => e.kind === 20000 && e.content.includes('syncs neural nets with')), { timeout: 5000 }).toBe(true);
+
+  // Home renders quoted replies with the same quoted-reply block and body split as geohash chat.
+  await page.locator('.footer-nav .nav-btn[aria-label="Home"]').click();
+  await expect(page.locator('.top-title')).toHaveText('Home');
+  const homeReply = page.locator('.home-msg', { hasText: 'replying in channel' });
+  await expect(homeReply).toBeVisible();
+  await expect(homeReply.locator('.quoted-reply')).toContainText(`@bob#${suffix(seed.identities.bob.pk)}`);
+  await expect(homeReply.locator('.quoted-reply')).toContainText('hello from the geohash room');
+  await expect(homeReply.locator('.msg-text')).toHaveText('replying in channel');
+  await expect(homeReply.locator('.msg-text')).not.toContainText('> @');
 });
 
 test('DM reply quotes the rumor and JSON viewer shows the decrypted message event', async ({ page }, testInfo) => {
@@ -949,7 +959,8 @@ test('Geohash references are clickable, old message stamps include dates, and ne
     oldTs,
   );
   const multi = makeEvent(seed.identities.bob, 20000, [['g', 'u4pruy'], ['g', 'dr5reg'], ['n', 'bob']], 'cross-room message for two geohashes', now - 30);
-  seed.events.push(oldMsg, multi);
+  const spamMsg = makeEvent(seed.identities.carol, 20000, [['g', 'spec'], ['n', 'carol']], 'filtered spam message', now - 20);
+  seed.events.push(oldMsg, multi, spamMsg);
   await installFakeRelay(page, seed.events);
   await bootFresh(page);
 
@@ -961,29 +972,68 @@ test('Geohash references are clickable, old message stamps include dates, and ne
   await expect(oldRow.locator('.msg-time')).toHaveText(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
   // Today's rows stay HH:MM.
   await expect(homeMulti.locator('.msg-time')).toHaveText(/^\d{2}:\d{2}$/);
+  const spamRow = page.locator('.home-msg', { hasText: 'filtered spam message' });
+  await expect(spamRow).toBeVisible();
 
-  // Privacy settings: hiding timestamps removes message times, day separators and DM list times, and persists.
+  // Word filter matches spam messages and shows the placeholder while full hiding is off.
+  await openSettings(page, 'filters');
+  await openFold(page, 'words');
+  await page.locator('.words-input').fill('spam\nencrypted hello');
+  await page.locator('.word-form').getByRole('button', { name: /save words/i }).click();
+  await expect(page.locator('.word-filter-block .form-msg')).toContainText('Saved 2 terms');
+  await page.locator('.overlay-close').click();
+  await expect(page.locator('.home-msg .msg-filtered')).toHaveCount(1);
+  await expect(page.locator('.home-msg', { hasText: 'filtered spam message' })).toHaveCount(0);
+
+  // Privacy settings: hiding timestamps and filtered messages (completely) persists across reload.
   await openSettings(page, 'privacy');
   const privacyPanel = page.locator('.settings-panel');
   await expect(privacyPanel).toContainText('Hide timestamps');
+  await expect(privacyPanel).toContainText('Hide filtered messages');
   const hideTs = privacyPanel.locator('#hide-timestamps');
+  const hideFiltered = privacyPanel.locator('#hide-filtered');
   await expect(hideTs).not.toBeChecked();
+  await expect(hideFiltered).not.toBeChecked();
   await hideTs.check();
   await expect(page.locator('body')).toHaveClass(/hide-timestamps/);
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem('heaven:settings:v1') || '{}').hideTimestamps)).toBe(true);
   expect(await page.locator('.home-msg').first().getAttribute('aria-label')).not.toMatch(/\d{4}-\d{2}-\d{2}|\d{2}:\d{2}/);
+  await hideFiltered.check();
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('heaven:settings:v1') || '{}').hideFiltered)).toBe(true);
   await page.locator('.overlay-close').click();
   await expect(oldRow.locator('.msg-time')).toBeHidden();
   await expect(page.locator('.home-feed-wrap .day-sep').first()).toBeHidden();
+  await expect(page.locator('.home-msg .msg-filtered')).toHaveCount(0);
+  await expect(spamRow).toHaveCount(0);
   await page.reload();
   await expect(page.locator('.app-shell')).toBeVisible({ timeout: 10_000 });
   await expect(page.locator('body')).toHaveClass(/hide-timestamps/);
   await expect(page.locator('.home-msg .msg-time').first()).toBeHidden();
+  await expect(page.locator('.home-msg .msg-filtered')).toHaveCount(0);
+  await expect(page.locator('.home-msg', { hasText: 'filtered spam message' })).toHaveCount(0);
+
+  // The hidden-filtered privacy option also removes rows from geohash channels.
+  await page.locator('.footer-nav .nav-btn[aria-label="Join a geohash channel"]').click();
+  await expect(page.locator('.mode-chip')).toContainText('COMMAND');
+  await page.keyboard.type('spec');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.top-title')).toHaveText('#spec');
+  await expect(page.locator('.chat-wrap .load-older')).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator('.chat-msg')).toHaveCount(0);
+  await expect(page.locator('.chat-msg .msg-filtered')).toHaveCount(0);
+  await page.locator('.footer-nav .nav-btn[aria-label="Home"]').click();
+  await expect(page.locator('.top-title')).toHaveText('Home');
+
   await openSettings(page, 'privacy');
+  await expect(page.locator('#hide-timestamps')).toBeChecked();
+  await expect(page.locator('#hide-filtered')).toBeChecked();
   await page.locator('#hide-timestamps').uncheck();
+  await page.locator('#hide-filtered').uncheck();
   await page.locator('.overlay-close').click();
   await expect(page.locator('.home-msg .msg-time').first()).toBeVisible();
+  await expect(page.locator('.home-msg .msg-filtered')).toHaveCount(1);
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem('heaven:settings:v1') || '{}').hideTimestamps)).toBe(false);
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('heaven:settings:v1') || '{}').hideFiltered)).toBe(false);
 
   // Valid #geohash references become highlighted buttons; emails and URL fragments stay plain text.
   const links = oldRow.locator('.geohash-link');

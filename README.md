@@ -59,7 +59,7 @@ Pass `--host 0.0.0.0` to `./start.sh` to expose the dev server on your network.
 - **Identity and signers:** remembered random `angelNNNN` key, local key import/export, NIP-07 extension, and lazy NIP-46 remote signer.
 - **Media:** metadata-stripped JPEG uploads to Blossom (BUD-02) encrypted with AES-256-GCM, plus public profile picture upload.
 - **Filters and appearance:** word filter, blocked users, NIP-13 proof-of-work (worker-mined outgoing geohash chat and DM wraps, incoming minimums), seven monochrome 24-shade schemes (default **Aperture** amber), and a scanlines/glow toggle.
-- **Privacy:** a Privacy settings tab with **Hide timestamps**, which hides message times, DM list times, day separators and timestamp screen-reader labels locally while leaving protocol events unchanged.
+- **Privacy:** a Privacy settings tab with **Hide timestamps** (hides message times, DM list times, day separators and timestamp screen-reader labels locally) and **Hide filtered messages** (omits word-filtered message rows entirely instead of showing placeholders); both persist locally while leaving protocol events unchanged.
 - **Vim-style shell:** NORMAL/INSERT/COMMAND modes, footer-only navigation, `:` commands, message menu, and panic wipe (`Ctrl+Shift+X`, `ZQ`, `:panic`).
 
 ## Keys and commands

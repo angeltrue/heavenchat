@@ -312,6 +312,7 @@ export function parseSettings(raw: unknown): Settings {
     crtEffects: true,
     theme: 'neuromancer',
     hideTimestamps: false,
+    hideFiltered: false,
   };
   if (!raw || typeof raw !== 'object') return fallback;
   const r = raw as Record<string, unknown>;
@@ -322,12 +323,14 @@ export function parseSettings(raw: unknown): Settings {
   const dmMin = bit(r.powDmMin, bit(legacyPow.dmMin, 0));
   const effects = typeof r.effects === 'boolean' ? r.effects : typeof r.crtEffects === 'boolean' ? r.crtEffects : true;
   const hideTimestamps = typeof r.hideTimestamps === 'boolean' ? r.hideTimestamps : false;
+  const hideFiltered = typeof r.hideFiltered === 'boolean' ? r.hideFiltered : false;
   return {
     relays: [...DEFAULTS.relays],
     pow: { publicMine: bits, dmMine: bits, publicMin, dmMin },
     crtEffects: effects,
     theme: resolveTheme(r.theme),
     hideTimestamps,
+    hideFiltered,
   };
 }
 

@@ -37,6 +37,8 @@ export interface Settings {
   theme: ThemeId;
   /** Privacy: hide message timestamps and day separators across all views. */
   hideTimestamps: boolean;
+  /** Privacy: omit word-filtered messages entirely instead of showing a hidden placeholder. */
+  hideFiltered: boolean;
 }
 
 export interface Profile {

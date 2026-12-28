@@ -134,6 +134,9 @@ describe('validation helpers', () => {
     expect(parseSettings({}).hideTimestamps).toBe(false);
     expect(parseSettings({ hideTimestamps: true }).hideTimestamps).toBe(true);
     expect(parseSettings({ hideTimestamps: 'yes' }).hideTimestamps).toBe(false);
+    expect(parseSettings({}).hideFiltered).toBe(false);
+    expect(parseSettings({ hideFiltered: true }).hideFiltered).toBe(true);
+    expect(parseSettings({ hideFiltered: 'yes' }).hideFiltered).toBe(false);
     expect(parseSettings({ theme: 'ghost' }).theme).toBe('coldwave');
     expect(parseSettings({ theme: 'tron' }).theme).toBe('coldwave');
     expect(parseSettings({ theme: 'coldwave' }).theme).toBe('coldwave');

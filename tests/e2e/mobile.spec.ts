@@ -219,6 +219,24 @@ test('touch flow: random boot, paste key, geohash chat sheet and hug, DMs, full-
   await settings.locator('.settings-tab', { hasText: 'privacy' }).tap();
   const hideTs = settings.locator('#hide-timestamps');
   await expect(hideTs).toBeVisible();
+  await expect(settings.locator('#hide-filtered')).toBeVisible();
+  const privacyLayout = await settings.evaluate((root) => {
+    return Array.from(root.querySelectorAll<HTMLElement>('.privacy-section .setting-toggle')).map((toggle) => {
+      const title = toggle.querySelector<HTMLElement>('.check-title')!.getBoundingClientRect();
+      const checkbox = toggle.querySelector<HTMLElement>('input[type="checkbox"]')!.getBoundingClientRect();
+      return {
+        rowHeight: toggle.getBoundingClientRect().height,
+        checkboxHeight: checkbox.height,
+        centerDelta: Math.abs(checkbox.top + checkbox.height / 2 - (title.top + title.height / 2)),
+      };
+    });
+  });
+  expect(privacyLayout).toHaveLength(2);
+  for (const row of privacyLayout) {
+    expect(row.rowHeight).toBeGreaterThanOrEqual(43.5);
+    expect(row.checkboxHeight).toBeGreaterThanOrEqual(43.5);
+    expect(row.centerDelta).toBeLessThanOrEqual(1.5);
+  }
   await hideTs.check();
   await expect(page.locator('body')).toHaveClass(/hide-timestamps/);
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem('heaven:settings:v1') || '{}').hideTimestamps)).toBe(true);

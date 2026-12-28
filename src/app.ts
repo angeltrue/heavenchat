@@ -451,6 +451,9 @@ export class App {
   private normalizedTerms: string[] = [];
   private wordFilter: string[] = [];
   private blocked = new Set<string>();
+  private blockedNames = new Map<string, string>();
+  private blockedProfileRequests = new Set<string>();
+  private blockedProfilesInFlight = false;
   private storageWarning = false;
   private storageWarnedToUser = false;
   private prefsNotice: string | undefined;
@@ -693,9 +696,21 @@ export class App {
     const bres = storageGet(this.storage, STORAGE_KEYS.blocked);
     if (bres.ok) {
       const parsed = safeJsonParse(bres.value!);
-      if (Array.isArray(parsed) && parsed.every((x) => typeof x === 'string')) {
-        for (const pk of parsed as string[]) {
-          if (isValidPubkeyHex(pk) && this.blocked.size < DEFAULTS.maxBlocked) this.blocked.add(pk);
+      if (Array.isArray(parsed)) {
+        for (const entry of parsed) {
+          let pk = '';
+          let name = '';
+          if (typeof entry === 'string') {
+            pk = entry;
+          } else if (entry && typeof entry === 'object') {
+            const r = entry as Record<string, unknown>;
+            pk = typeof r.pubkey === 'string' ? r.pubkey.toLowerCase() : '';
+            name = typeof r.name === 'string' ? normalizeNickname(r.name) : '';
+          }
+          if (isValidPubkeyHex(pk) && this.blocked.size < DEFAULTS.maxBlocked) {
+            this.blocked.add(pk);
+            if (name) this.blockedNames.set(pk, name);
+          }
         }
       } else {
         storageRemove(this.storage, STORAGE_KEYS.blocked);
@@ -738,6 +753,7 @@ export class App {
       effects: this.settings.crtEffects,
       theme: this.settings.theme,
       hideTimestamps: this.settings.hideTimestamps,
+      hideFiltered: this.settings.hideFiltered,
     };
     if (!storageSet(this.storage, STORAGE_KEYS.settings, JSON.stringify(payload))) {
       this.warnStorageOnce('Could not save settings. Changes apply for this session only.');
@@ -755,7 +771,11 @@ export class App {
   }
 
   private persistBlocked(): boolean {
-    if (!storageSet(this.storage, STORAGE_KEYS.blocked, JSON.stringify([...this.blocked]))) {
+    const entries = [...this.blocked].map((pubkey) => {
+      const name = this.blockedNames.get(pubkey);
+      return name ? { pubkey, name } : { pubkey };
+    });
+    if (!storageSet(this.storage, STORAGE_KEYS.blocked, JSON.stringify(entries))) {
       this.warnStorageOnce('Could not save the block list. It applies for this session only.');
       return false;
     }
@@ -774,6 +794,20 @@ export class App {
     const norm = normalizeForFilter(text);
     for (const term of this.normalizedTerms) if (norm.includes(term)) return true;
     return false;
+  }
+
+  /** Hide word-filtered message rows entirely when the privacy option is enabled. */
+  private shouldHideFilteredMessage(text: string): boolean {
+    return this.settings.hideFiltered && !isStandaloneMediaMarker(text) && this.isWordFiltered(text);
+  }
+
+  private quotedBodyText(content: string): string {
+    const quoted = parseQuotedReply(content);
+    return quoted ? quoted.body : content;
+  }
+
+  private storedMessageHidden(content: string): boolean {
+    return this.shouldHideFilteredMessage(this.quotedBodyText(content));
   }
 
   private filteredName(pubkey: string): string {
@@ -2199,6 +2233,7 @@ export class App {
     const batchIds = new Set<string>();
     const clean = items.filter(({ record }) => {
       if (this.blocked.has(record.pubkey) || batchIds.has(record.id)) return false;
+      if (this.storedMessageHidden(record.content)) return false;
       if (scroll.querySelector(`.home-msg[data-message-id="${CSS.escape(record.id)}"]`)) return false;
       batchIds.add(record.id);
       return true;
@@ -2223,7 +2258,8 @@ export class App {
         prevDay = day;
         frag.append(createEl('div', { class: 'day-sep', attrs: { role: 'separator' } }, createEl('span', { text: dayLabel(dtime) })));
       }
-      frag.append(this.buildHomeStoredRow(geohash, record));
+      const row = this.buildHomeStoredRow(geohash, record);
+      if (row) frag.append(row);
     }
     scroll.append(frag);
     if (scroll.querySelectorAll('.home-msg').length > DEFAULTS.maxMessagesPerView + 30) {
@@ -3171,6 +3207,8 @@ export class App {
   private appendPublicRowLive(feed: PublicFeed, msg: PublicMessage): void {
     const el = this.refs?.content.querySelector<HTMLElement>('.feed-scroll');
     if (!el) return;
+    const row = this.buildPublicRow(msg, feed);
+    if (!row) return;
     const lastRow = el.querySelector<HTMLElement>('.msg[data-message-id]');
     const rows = el.querySelectorAll<HTMLElement>('.msg[data-message-id]');
     const prev = rows.length ? rows[rows.length - 1]! : null;
@@ -3179,7 +3217,7 @@ export class App {
     if (prevDay !== dayKey(displayTime(msg.created_at))) {
       el.append(createEl('div', { class: 'day-sep', attrs: { role: 'separator' } }, createEl('span', { text: dayLabel(displayTime(msg.created_at)) })));
     }
-    el.append(this.buildPublicRow(msg, feed));
+    el.append(row);
     const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
     if (feed.atBottom || atBottom) {
       el.scrollTop = el.scrollHeight;
@@ -3240,12 +3278,14 @@ export class App {
           const msg = feed.items.get(id);
           if (!msg) continue;
           if (this.blocked.has(msg.pubkey)) continue;
+          const row = this.buildPublicRow(msg, feed);
+          if (!row) continue;
           const day = dayKey(displayTime(msg.created_at));
           if (day !== prevDay) {
             prevDay = day;
             frag.append(createEl('div', { class: 'day-sep', attrs: { role: 'separator' } }, createEl('span', { text: dayLabel(displayTime(msg.created_at)) })));
           }
-          frag.append(this.buildPublicRow(msg, feed));
+          frag.append(row);
         }
         scroll.append(frag);
       };
@@ -3361,10 +3401,13 @@ export class App {
     return geohashDisplayName(base, pubkey);
   }
 
-  private buildHomeStoredRow(geohash: string, stored: StoredChatMessage): HTMLElement {
+  private buildHomeStoredRow(geohash: string, stored: StoredChatMessage): HTMLElement | null {
+    const quoted = parseQuotedReply(stored.content);
+    const bodyText = quoted ? quoted.body : stored.content;
+    if (this.shouldHideFilteredMessage(bodyText)) return null;
     const color = userColorIndex(stored.pubkey);
     const dtime = displayTime(stored.created_at);
-    const action = this.isActionContent(stored.content);
+    const action = this.isActionContent(bodyText);
     const display = this.homeMessageName(stored.nickname, stored.pubkey);
     const fullTime = formatFullTime(stored.created_at);
     const ariaBase = `Message from ${display} in #${geohash}`;
@@ -3374,6 +3417,7 @@ export class App {
       dataset: { messageId: stored.id, author: stored.pubkey, createdAt: String(stored.created_at), day: dayKey(dtime), scope: 'home', ariaBase },
     });
     const body = createEl('div', { class: 'msg-body' });
+    if (quoted) body.append(this.buildQuotedReplyEl(quoted));
     const flow = createEl('div', { class: 'msg-flow' });
     flow.append(
       createEl('button', {
@@ -3397,12 +3441,12 @@ export class App {
         }),
       );
     }
-    const markerOnly = isStandaloneMediaMarker(stored.content);
-    const filtered = !markerOnly && this.isWordFiltered(stored.content) && !this.revealedIds.has(stored.id);
+    const markerOnly = isStandaloneMediaMarker(bodyText);
+    const filtered = !markerOnly && this.isWordFiltered(bodyText) && !this.revealedIds.has(stored.id);
     if (!markerOnly) {
       const textEl = createEl('span', { class: 'msg-text' });
       if (filtered) textEl.append(this.buildFilteredContent(stored.id));
-      else textEl.append(this.renderRichContent(stored.content, display));
+      else textEl.append(this.renderRichContent(bodyText, display));
       flow.append(textEl);
     }
     const time = document.createElement('time');
@@ -3413,7 +3457,7 @@ export class App {
     flow.append(time);
     body.append(flow);
     if (!filtered) {
-      const media = this.buildMediaSection(extractMedia(stored.content, stored.tags ?? []), stored.id);
+      const media = this.buildMediaSection(extractMedia(bodyText, stored.tags ?? []), stored.id);
       if (media) body.append(media);
     }
     row.append(body);
@@ -3438,19 +3482,23 @@ export class App {
     wrap.append(scroll);
     content.append(wrap);
     this.homeRefreshDirty = false;
-    const items = this.allStoredChatMessages().filter((item) => !this.blocked.has(item.msg.pubkey)).slice(-DEFAULTS.maxMessagesPerView);
+    const items = this.allStoredChatMessages()
+      .filter((item) => !this.blocked.has(item.msg.pubkey) && !this.storedMessageHidden(item.msg.content))
+      .slice(-DEFAULTS.maxMessagesPerView);
     if (items.length) {
       // Render every logged message synchronously so live updates never restart a partial chunk.
       const frag = document.createDocumentFragment();
       let prevDay = '';
       for (const item of items) {
+        const row = this.buildHomeStoredRow(item.geohash, item.msg);
+        if (!row) continue;
         const dtime = displayTime(item.msg.created_at);
         const day = dayKey(dtime);
         if (day !== prevDay) {
           prevDay = day;
           frag.append(createEl('div', { class: 'day-sep', attrs: { role: 'separator' } }, createEl('span', { text: dayLabel(dtime) })));
         }
-        frag.append(this.buildHomeStoredRow(item.geohash, item.msg));
+        frag.append(row);
       }
       scroll.append(frag);
     }
@@ -3557,12 +3605,13 @@ export class App {
     return el;
   }
 
-  private buildChatRow(msg: ChatMessage, chat: ChannelChat): HTMLElement {
+  private buildChatRow(msg: ChatMessage, chat: ChannelChat): HTMLElement | null {
     const own = msg.fromMe || msg.pubkey === chat.ownPubkey;
     const color = userColorIndex(msg.pubkey);
     const dtime = displayTime(msg.created_at);
     const quoted = parseQuotedReply(msg.content);
     const bodyText = quoted ? quoted.body : msg.content;
+    if (this.shouldHideFilteredMessage(bodyText)) return null;
     const action = this.isActionContent(bodyText);
     const display = this.chatName(msg.pubkey, msg.nickname, true);
     const fullTime = formatFullTime(msg.created_at);
@@ -3711,10 +3760,12 @@ export class App {
     const rows = el.querySelectorAll<HTMLElement>('.msg[data-message-id]');
     const prev = rows.length ? rows[rows.length - 1]! : null;
     const prevDay = prev?.dataset.day;
+    const row = this.buildChatRow(msg, chat);
+    if (!row) return;
     if (prevDay !== dayKey(displayTime(msg.created_at))) {
       el.append(createEl('div', { class: 'day-sep', attrs: { role: 'separator' } }, createEl('span', { text: dayLabel(displayTime(msg.created_at)) })));
     }
-    el.append(this.buildChatRow(msg, chat));
+    el.append(row);
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
     const atBottom = dist < 64;
     if (chat.atBottom || atBottom) {
@@ -3778,12 +3829,14 @@ export class App {
           const msg = chat.messages.get(id);
           if (!msg) continue;
           if (this.blocked.has(msg.pubkey)) continue;
+          const row = this.buildChatRow(msg, chat);
+          if (!row) continue;
           const day = dayKey(displayTime(msg.created_at));
           if (day !== prevDay) {
             prevDay = day;
             frag.append(createEl('div', { class: 'day-sep', attrs: { role: 'separator' } }, createEl('span', { text: dayLabel(displayTime(msg.created_at)) })));
           }
-          frag.append(this.buildChatRow(msg, chat));
+          frag.append(row);
         }
         scroll.append(frag);
       };
@@ -4070,7 +4123,7 @@ export class App {
       if (geo) return geo;
     }
     const p = this.profiles.get(pubkey);
-    const raw = normalizeNickname(p?.display_name || p?.name || '');
+    const raw = normalizeNickname(p?.display_name || p?.name || this.blockedNames.get(pubkey) || '');
     if (raw) return raw;
     if (this.auth && pubkey === this.auth.pubkey) {
       const own = normalizeNickname(this.auth.defaultName ?? '');
@@ -4817,7 +4870,8 @@ export class App {
 
   // ───────────────────────────── message rows & rich content ─────────────────────────────
 
-  private buildPublicRow(msg: PublicMessage, feed: PublicFeed): HTMLElement {
+  private buildPublicRow(msg: PublicMessage, feed: PublicFeed): HTMLElement | null {
+    if (this.shouldHideFilteredMessage(msg.content)) return null;
     const own = msg.pubkey === this.auth?.pubkey;
     const color = userColorIndex(msg.pubkey);
     const dtime = displayTime(msg.created_at);
@@ -4896,12 +4950,13 @@ export class App {
     return row;
   }
 
-  private buildDmRow(msg: DmMessage, peer: string): HTMLElement {
+  private buildDmRow(msg: DmMessage, peer: string): HTMLElement | null {
     const own = msg.fromMe;
     const color = userColorIndex(msg.sender);
     const dtime = displayTime(msg.created_at);
     const quoted = parseQuotedReply(msg.content);
     const bodyText = quoted ? quoted.body : msg.content;
+    if (this.shouldHideFilteredMessage(bodyText)) return null;
     const action = this.isActionContent(bodyText);
     const fullTime = formatFullTime(msg.created_at);
     const ariaBase = `Message from ${this.displayName(msg.sender)}`;
@@ -6049,11 +6104,7 @@ export class App {
         if (this.dm.loading) {
           scroll.append(this.buildFeedSkeleton(this.newFeed('notes')));
         } else {
-          const empty = createEl('div', { class: 'dm-empty-thread' });
-          const art = createEl('div', { class: 'empty-mark small', attrs: { 'aria-hidden': 'true' } });
-          art.append(icon('lock', 20));
-          empty.append(createEl('h3', { text: `No messages with @${this.displayName(peer)}` }));
-          scroll.append(empty);
+          scroll.append(this.buildEmptyDmThread(peer));
         }
       } else {
         let prevDay = '';
@@ -6061,14 +6112,17 @@ export class App {
         for (const id of conv.order) {
           const msg = conv.messages.get(id);
           if (!msg) continue;
+          const row = this.buildDmRow(msg, peer);
+          if (!row) continue;
           const day = dayKey(displayTime(msg.created_at));
           if (day !== prevDay) {
             prevDay = day;
             frag.append(createEl('div', { class: 'day-sep', attrs: { role: 'separator' } }, createEl('span', { text: dayLabel(displayTime(msg.created_at)) })));
           }
-          frag.append(this.buildDmRow(msg, peer));
+          frag.append(row);
         }
-        scroll.append(frag);
+        if (frag.childNodes.length) scroll.append(frag);
+        else scroll.append(this.buildEmptyDmThread(peer));
       }
     }
 
@@ -6126,9 +6180,19 @@ export class App {
     return item;
   }
 
+  private buildEmptyDmThread(peer: string): HTMLElement {
+    const empty = createEl('div', { class: 'dm-empty-thread' });
+    const art = createEl('div', { class: 'empty-mark small', attrs: { 'aria-hidden': 'true' } });
+    art.append(icon('lock', 20));
+    empty.append(art, createEl('h3', { text: `No messages with @${this.displayName(peer)}` }));
+    return empty;
+  }
+
   private appendDmRowLive(peer: string, msg: DmMessage): void {
     const scroll = this.refs?.content.querySelector<HTMLElement>('.dm-thread-scroll');
     if (!scroll) return;
+    const row = this.buildDmRow(msg, peer);
+    if (!row) return;
     const existingRows = scroll.querySelectorAll<HTMLElement>('.msg[data-message-id]');
     if (!existingRows.length) {
       const saved = { atBottom: true, scrollTop: 0 };
@@ -6141,7 +6205,7 @@ export class App {
     if (prev.dataset.day !== dayKey(displayTime(msg.created_at))) {
       scroll.append(createEl('div', { class: 'day-sep', attrs: { role: 'separator' } }, createEl('span', { text: dayLabel(displayTime(msg.created_at)) })));
     }
-    scroll.append(this.buildDmRow(msg, peer));
+    scroll.append(row);
     const atBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80;
     if (atBottom || this.dm.viewPos.get(peer)?.atBottom) {
       scroll.scrollTop = scroll.scrollHeight;
@@ -6346,6 +6410,8 @@ export class App {
   private appendDmLocalRow(peer: string, msg: DmMessage): void {
     const scroll = this.refs?.content.querySelector<HTMLElement>('.dm-thread-scroll');
     if (!scroll) return;
+    const row = this.buildDmRow(msg, peer);
+    if (!row) return;
     const rows = scroll.querySelectorAll<HTMLElement>('.msg[data-message-id]');
     if (!rows.length) {
       this.dm.viewPos.set(peer, { atBottom: true, scrollTop: 0 });
@@ -6358,7 +6424,7 @@ export class App {
     if (prev.dataset.day !== dayKey(displayTime(msg.created_at))) {
       scroll.append(createEl('div', { class: 'day-sep', attrs: { role: 'separator' } }, createEl('span', { text: dayLabel(displayTime(msg.created_at)) })));
     }
-    scroll.append(this.buildDmRow(msg, peer));
+    scroll.append(row);
     scroll.scrollTop = scroll.scrollHeight;
     this.dm.viewPos.set(peer, { atBottom: true, scrollTop: scroll.scrollTop });
     this.updateChromeTitleOnly();
@@ -6523,7 +6589,76 @@ export class App {
     return this.blocked.has(pubkey);
   }
 
-  private toggleBlock(pubkey: string): void {
+  private setBlockedName(pubkey: string, raw: string): boolean {
+    if (!this.blocked.has(pubkey)) return false;
+    const name = normalizeNickname(raw);
+    if (!name || name === 'anon' || this.blockedNames.get(pubkey) === name) return false;
+    this.blockedNames.set(pubkey, name);
+    this.persistBlocked();
+    return true;
+  }
+
+  /** Fetch kind-0 profiles for blocked pubkeys so the block list can show real usernames. */
+  private async refreshBlockedProfiles(): Promise<void> {
+    if (!this.pool || !this.auth || this.blockedProfilesInFlight) return;
+    const session = this.session;
+    const pool = this.pool;
+    const now = Date.now();
+    const missing: string[] = [];
+    for (const pk of this.blocked) {
+      if (this.profiles.has(pk) || this.blockedProfileRequests.has(pk)) continue;
+      const missAt = this.profileMissing.get(pk);
+      if (missAt && now - missAt < 20_000) continue;
+      missing.push(pk);
+    }
+    if (!missing.length) return;
+    this.blockedProfilesInFlight = true;
+    let changed = false;
+    try {
+      for (let i = 0; i < missing.length; i += DEFAULTS.profileBatch) {
+        const batch = missing.slice(i, i + DEFAULTS.profileBatch);
+        for (const pk of batch) this.blockedProfileRequests.add(pk);
+        let raw: { event: unknown }[] = [];
+        try {
+          raw = await pool.query(this.settings.relays, [{ kinds: [KINDS.metadata], authors: batch }], 3000);
+        } catch {
+          raw = [];
+        }
+        if (session !== this.session) return;
+        const grouped = new Map<string, { event: unknown }[]>();
+        for (const item of raw) {
+          const ev = item.event as { pubkey?: unknown };
+          if (typeof ev?.pubkey === 'string' && batch.includes(ev.pubkey)) {
+            const list = grouped.get(ev.pubkey) ?? [];
+            list.push(item);
+            grouped.set(ev.pubkey, list);
+          }
+        }
+        for (const pk of batch) {
+          this.blockedProfileRequests.delete(pk);
+          if (!this.blocked.has(pk)) continue;
+          const items = grouped.get(pk);
+          const profile = items ? this.profileFromRaw(items, pk) : null;
+          if (profile) {
+            if (this.setProfile(profile)) changed = true;
+            this.profileMissing.delete(pk);
+            if (this.setBlockedName(pk, profile.display_name || profile.name || '')) changed = true;
+          } else {
+            this.profileMissing.set(pk, Date.now());
+          }
+        }
+      }
+    } finally {
+      this.blockedProfilesInFlight = false;
+      if (session !== this.session) this.blockedProfileRequests.clear();
+    }
+    if (changed) {
+      this.onProfilesChanged();
+      this.refreshBlockedListDom();
+    }
+  }
+
+  private toggleBlock(pubkey: string, nicknameOverride?: string): void {
     if (!this.auth) return;
     if (!isValidPubkeyHex(pubkey)) {
       this.showToast('Invalid public key.', 'error');
@@ -6533,9 +6668,12 @@ export class App {
       this.showToast('You cannot block yourself.', 'error');
       return;
     }
-    const name = this.displayName(pubkey, false);
+    const name = this.displayName(pubkey, false, nicknameOverride);
     if (this.blocked.has(pubkey)) {
       this.blocked.delete(pubkey);
+      this.blockedNames.delete(pubkey);
+      this.blockedProfileRequests.delete(pubkey);
+      this.profileMissing.delete(pubkey);
       this.persistBlocked();
       this.showToast(`Unblocked @${name}.`, 'success', 2600);
     } else {
@@ -6543,9 +6681,12 @@ export class App {
         this.showToast(`Block list full (${DEFAULTS.maxBlocked}). Unblock someone first.`, 'error', 4200);
         return;
       }
+      const knownName = this.baseName(pubkey, nicknameOverride);
       this.blocked.add(pubkey);
+      if (knownName && knownName !== 'anon') this.blockedNames.set(pubkey, knownName);
       this.persistBlocked();
       this.showToast(`Blocked @${name}.`, 'success', 3000);
+      void this.refreshBlockedProfiles();
     }
     this.afterFilterStateChanged();
   }
@@ -6556,7 +6697,10 @@ export class App {
     } else if (this.overlay) {
       // Settings / Help stay open; lists are refreshed by their own handlers.
     }
-    if (this.view === 'channel' && this.channelChat) {
+    if (this.view === 'home') {
+      this.renderHomeFeed();
+      this.updateChromeTitleOnly();
+    } else if (this.view === 'channel' && this.channelChat) {
       this.rerenderChatPreserving(this.channelChat);
     } else if (this.view === 'notes') {
       const feed = this.activeFeed();
@@ -6750,6 +6894,12 @@ export class App {
     const notesReason = 'Open a channel or DM first';
     const selfReason = 'Not available on your own message';
     const authorIsBlocked = this.blocked.has(author);
+    const authorNickname =
+      p.scope === 'chat'
+        ? ((p.message as ChatMessage).nickname ?? this.geoNicknameFor(author))
+        : p.scope === 'notes'
+          ? (p.message as PublicMessage).nickname
+          : undefined;
 
     menu.append(
       addItem('Mention', 'at', () => {
@@ -6780,7 +6930,7 @@ export class App {
       }, { disabled: onNotes || isOwn, reason: onNotes ? notesReason : isOwn ? selfReason : undefined }),
       addItem(authorIsBlocked ? 'Unblock' : 'Block', 'block', () => {
         this.closePopup(false);
-        this.toggleBlock(author);
+        this.toggleBlock(author, authorNickname);
       }, { disabled: isOwn, reason: isOwn ? 'You cannot block yourself' : undefined, danger: !authorIsBlocked }),
       addItem('JSON', 'file', () => {
         this.closePopup(false);
@@ -8010,6 +8160,35 @@ export class App {
     return wrap;
   }
 
+  private fillBlockedList(list: HTMLElement): void {
+    clearEl(list);
+    if (!this.blocked.size) {
+      list.append(createEl('div', { class: 'setting-empty', text: 'No blocked users.' }));
+      return;
+    }
+    for (const pk of [...this.blocked].sort((a, b) => this.displayName(a, false).localeCompare(this.displayName(b, false)))) {
+      const name = this.displayName(pk, false);
+      const row = createEl('div', { class: 'setting-row blocked-row' });
+      const text = createEl('div', { class: 'setting-row-text' });
+      text.append(createEl('span', { class: 'setting-name', text: name }), createEl('span', { class: 'setting-sub', text: shortNpub(this.npubFor(pk)) }));
+      const unblock = button('unblock', {
+        class: 'btn tiny',
+        attrs: { 'aria-label': `Unblock ${name}` },
+        onClick: () => {
+          this.toggleBlock(pk);
+          this.renderOverlay();
+        },
+      });
+      row.append(text, unblock);
+      list.append(row);
+    }
+  }
+
+  private refreshBlockedListDom(): void {
+    const list = this.overlayRoot.querySelector<HTMLElement>('.blocked-list');
+    if (list) this.fillBlockedList(list);
+  }
+
   private renderFilterSettings(): HTMLElement {
     const wrap = createEl('div', { class: 'settings-section filters-section' });
     wrap.append(createEl('h3', { text: 'Filters' }));
@@ -8071,26 +8250,9 @@ export class App {
     const blockedBlock = createEl('div', { class: 'blocked-block' });
     wrap.append(this.settingsFold('blocked', 'blocked users', blockedBlock, `${this.blocked.size} blocked`));
     const list = createEl('div', { class: 'setting-list blocked-list' });
-    if (!this.blocked.size) {
-      list.append(createEl('div', { class: 'setting-empty', text: 'No blocked users.' }));
-    } else {
-      for (const pk of [...this.blocked].sort((a, b) => this.displayName(a, false).localeCompare(this.displayName(b, false)))) {
-        const row = createEl('div', { class: 'setting-row blocked-row' });
-        const text = createEl('div', { class: 'setting-row-text' });
-        text.append(createEl('span', { class: 'setting-name', text: this.displayName(pk, false) }), createEl('span', { class: 'setting-sub', text: shortNpub(this.npubFor(pk)) }));
-        const unblock = button('unblock', {
-          class: 'btn tiny',
-          attrs: { 'aria-label': `Unblock ${this.displayName(pk, false)}` },
-          onClick: () => {
-            this.toggleBlock(pk);
-            this.renderOverlay();
-          },
-        });
-        row.append(text, unblock);
-        list.append(row);
-      }
-    }
+    this.fillBlockedList(list);
     blockedBlock.append(list);
+    if (this.blocked.size) void this.refreshBlockedProfiles();
 
     // ── proof of work (outgoing + restored incoming filters) ──
     const powBlock = createEl('div', { class: 'pow-block' });
@@ -8188,7 +8350,19 @@ export class App {
     const txt = createEl('span', { class: 'check-text' });
     txt.append(createEl('span', { class: 'check-title', text: 'Hide timestamps' }));
     row.append(cb, txt);
-    wrap.append(row);
+
+    const filteredRow = createEl('label', { class: 'check-row setting-toggle', attrs: { for: 'hide-filtered' } });
+    const filteredCb = createEl('input', { id: 'hide-filtered', type: 'checkbox' }) as HTMLInputElement;
+    filteredCb.checked = this.settings.hideFiltered;
+    filteredCb.addEventListener('change', () => {
+      this.settings.hideFiltered = filteredCb.checked;
+      this.persistSettings();
+      this.afterFilterStateChanged();
+    });
+    const filteredTxt = createEl('span', { class: 'check-text' });
+    filteredTxt.append(createEl('span', { class: 'check-title', text: 'Hide filtered messages' }));
+    filteredRow.append(filteredCb, filteredTxt);
+    wrap.append(row, filteredRow);
     return wrap;
   }
 
