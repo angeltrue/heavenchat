@@ -4,7 +4,7 @@ import * as nip19 from 'nostr-tools/nip19';
 import { unwrapEvent as unwrapNip17Event } from 'nostr-tools/nip17';
 import { verifyEvent } from 'nostr-tools/pure';
 import { buildSeed, makeEvent, makeDmWrap, makeLegacyDmWrap, profileEvent, unwrapDmWrap, unwrapLegacyDmWrap } from './seed';
-import { connectionList, installFakeRelay, publishedEvents, publishedOn, pushEvent, seedEvents, seedRelayOnly } from './fake-relay';
+import { connectionList, installFakeRelay, publishedEvents, publishedOn, pushEvent, pushNotice, seedEvents, seedRelayOnly } from './fake-relay';
 import { bootFresh, dismissToast, enterInsert, joinChannel, openFold, openMessageMenu, openSettings, switchIdentity } from './helpers';
 import { decodeBitchatEmbedded, decodeBitchatEmbeddedPacket, encodeBitchatEmbedded, parseBitchatPacket } from '../../src/nostr/embedded';
 import { base64UrlToBytes } from '../../src/utils';
@@ -466,11 +466,12 @@ test('Chat mentions with spaces/symbols, replies, NIP-25 reactions, generic * ac
   await expect(actionRow.locator('.msg-text')).toHaveText('* someone does a backflip *');
   await expect(actionRow.locator('.nick')).toHaveCount(0);
 
-  // :me keeps both asterisks and :hug / :slap use the reworded cyberpunk lines.
+  // :me keeps both asterisks without auto-prepending the username; :hug / :slap use the reworded cyberpunk lines.
   await runCommand(page, 'me glides through neon rain');
   const meRow = page.locator('.chat-msg.action-line', { hasText: 'glides through neon rain' });
   await expect(meRow).toBeVisible({ timeout: 10_000 });
-  await expect(meRow.locator('.msg-text')).toHaveText('* Tester glides through neon rain *');
+  await expect(meRow.locator('.msg-text')).toHaveText('* glides through neon rain *');
+  await expect(meRow).not.toContainText('Tester');
   await runCommand(page, `hug ${seed.identities.bob.npub}`);
   await expect.poll(async () => (await publishedEvents(page)).some((e: any) => e.kind === 20000 && e.content.includes('syncs neural nets with')), { timeout: 5000 }).toBe(true);
 
@@ -2154,4 +2155,33 @@ test('Viewing a profile from Home loads the username when its relay responds aft
   await expect(panel).toBeVisible();
   await expect(panel.locator('.profile-name')).toHaveText(new RegExp(`^Alice#${suffix(seed.identities.alice.pk)}$`), { timeout: 10_000 });
   await expect(panel).toContainText('slow relay profile');
+});
+
+test('Relay rate limits back off publishes, retry automatically, and coalesce notices', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'desktop flow');
+  const seed = buildSeed();
+  await installFakeRelay(page, seed.events);
+  await bootFresh(page);
+  await switchIdentity(page, seed.identities.me.nsec, 'Tester');
+  await joinChannel(page, 'u4pruy');
+  await enterInsert(page);
+  await page.evaluate(() => (window as any).__heavenTest.rejectNext(20000, 'rate limited chat', 'rate-limited: retry after 2s'));
+  await page.locator('#composer-input').fill('rate limited chat');
+  const started = Date.now();
+  await page.locator('#composer-input').press('Enter');
+  const row = page.locator('.chat-msg.own', { hasText: 'rate limited chat' });
+  await expect(row).toBeVisible({ timeout: 5000 });
+  // Still waiting on the relay-provided 2s retry window instead of immediately failing.
+  await page.waitForTimeout(1100);
+  await expect(row.locator('.chat-status')).toHaveClass(/status-pending/);
+  expect((await publishedEvents(page)).some((e: any) => e.kind === 20000 && e.content === 'rate limited chat')).toBe(false);
+  await expect(row.locator('.chat-status')).toBeHidden({ timeout: 8000 });
+  expect(Date.now() - started).toBeGreaterThanOrEqual(1900);
+  expect((await publishedEvents(page)).some((e: any) => e.kind === 20000 && e.content === 'rate limited chat')).toBe(true);
+
+  // Repeated rate-limit NOTICEs from one relay produce one friendly warning, not raw error spam.
+  await pushNotice(page, 'wss://relay.damus.io', 'rate-limited: slow down');
+  await pushNotice(page, 'wss://relay.damus.io', 'rate-limited: slow down');
+  await expect(page.locator('#toast-root .toast')).toHaveCount(1);
+  await expect(page.locator('#toast-root .toast')).toContainText('relay.damus.io is rate-limiting requests; backing off retries.');
 });

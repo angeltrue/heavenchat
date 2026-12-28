@@ -267,6 +267,12 @@ export async function installFakeRelay(page: Page, seedEvents: unknown[], opts: 
         rejectNext(kind: number, content: string, message: string) {
           state.rejectNext = { kind, content, message, seenRelays: new Set() };
         },
+        notice(relayUrl: string, text: string) {
+          const target = norm(relayUrl);
+          for (const c of state.connections) {
+            if (c.url === target && c.readyState === 1) c.onmessage?.({ data: JSON.stringify(['NOTICE', text]) });
+          }
+        },
         rejectAuth() {
           // Reserved for auth-failure tests.
         },
@@ -313,4 +319,8 @@ export async function publishedOn(page: Page, relayUrl: string): Promise<any[]> 
 
 export async function setOffline(page: Page, offline: boolean): Promise<void> {
   await page.evaluate((v) => (window as any).__heavenTest.setOffline(v), offline);
+}
+
+export async function pushNotice(page: Page, relayUrl: string, text: string): Promise<void> {
+  await page.evaluate(({ relayUrl: url, text: msg }) => (window as any).__heavenTest.notice(url, msg), { relayUrl, text });
 }

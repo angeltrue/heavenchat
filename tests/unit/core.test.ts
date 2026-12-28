@@ -29,6 +29,7 @@ import {
   validateSignedEventForTemplate,
 } from '../../src/nostr/validate';
 import { parseCommandLine, lookupCommand, allCommandNames, COMMANDS } from '../../src/commands';
+import { rateLimitRetryMs } from '../../src/nostr/rateLimit';
 
 describe('keys and generation', () => {
   it('accepts nsec and hex, deriving the same public key', () => {
@@ -262,5 +263,14 @@ describe('validation helpers', () => {
       expect(lookupCommand(row.name)?.def.name).toBe(row.canonical);
     }
     expect(STORAGE_KEYS.settings).toBe('heaven:settings:v1');
+  });
+
+  it('recognizes relay rate limits and parses their retry delays', () => {
+    expect(rateLimitRetryMs('rate-limited: slow down')).toBe(5000);
+    expect(rateLimitRetryMs('Too many requests; retry after 12s')).toBe(12000);
+    expect(rateLimitRetryMs('error: quota exceeded, try again in 2 minutes')).toBe(120000);
+    expect(rateLimitRetryMs('429: retry in 30')).toBe(30000);
+    expect(rateLimitRetryMs('rate-limited: retry after 0s')).toBe(1000);
+    expect(rateLimitRetryMs('blocked: no')).toBeNull();
   });
 });

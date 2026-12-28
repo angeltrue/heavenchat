@@ -162,7 +162,8 @@ test('Vim pass: normal keys, ":" command line, :q, modes, read-only input, Esc l
   await page.keyboard.press('Enter');
   const vimAction = page.locator('.chat-msg.action-line', { hasText: 'tests vim' });
   await expect(vimAction).toBeVisible({ timeout: 10_000 });
-  await expect(vimAction).toContainText('* Tester tests vim *');
+  await expect(vimAction).toContainText('* tests vim *');
+  await expect(vimAction).not.toContainText('Tester');
   await expect(page.locator('.mode-chip')).toContainText('NORMAL');
   await page.keyboard.press(':');
   await page.keyboard.press('ArrowUp');

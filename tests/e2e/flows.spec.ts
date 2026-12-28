@@ -96,8 +96,9 @@ test('Geohash chat: join, send kind-20000 with nickname/client tags, mentions, l
   await runCommand(page, 'me tests heaven chat');
   const meRow = page.locator('.chat-msg.action-line', { hasText: 'tests heaven chat' });
   await expect(meRow).toBeVisible({ timeout: 10_000 });
-  await expect(meRow).toContainText('* Tester tests heaven chat *');
-  await expect.poll(async () => (await publishedEvents(page)).some((e: any) => e.kind === 20000 && e.content === '* Tester tests heaven chat *'), { timeout: 10_000 }).toBe(true);
+  await expect(meRow).toContainText('* tests heaven chat *');
+  await expect(meRow).not.toContainText('Tester');
+  await expect.poll(async () => (await publishedEvents(page)).some((e: any) => e.kind === 20000 && e.content === '* tests heaven chat *'), { timeout: 10_000 }).toBe(true);
 
   // Block hides the sender's messages immediately in the active chat.
   await openMessageMenu(liveRow);

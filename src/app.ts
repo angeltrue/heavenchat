@@ -54,7 +54,6 @@ import {
   parseSettings,
   pubkeyToNpub,
   randomBytes,
-  randomInt,
   bytesToHexString,
   safeClipboardCopy,
   safeJsonParse,
@@ -81,6 +80,9 @@ import {
   validateReactionContent,
 } from './nostr/validate';
 import { RelayPool, type PoolSub } from './nostr/relayPool';
+import { rateLimitRetryMs } from './nostr/rateLimit';
+import type { OutboxState, PublishSummary, RetryPublisher } from './nostr/retryPublisher';
+export type { OutboxState, PublishSummary } from './nostr/retryPublisher';
 import { allGeoRelayUrls, channelGeoRelays, closestGeoRelays, ensureGeoRelays, geohashPublishRelays } from './nostr/geoRelaysLazy';
 import {
   buildGeohashChatTemplate,
@@ -120,16 +122,6 @@ const BOOT_LOGO = [
   ' ██   ██ ██      ██   ██  ██  ██  ██      ██  ██ ██',
   ' ██   ██ ███████ ██   ██   ████   ███████ ██   ████',
 ].join('\n');
-
-export interface PublishSummary {
-  ok: boolean;
-  accepted: number;
-  total: number;
-  detail: string;
-  results: { relay: string; ok: boolean; message: string }[];
-}
-
-export type OutboxState = 'pending' | 'sent' | 'failed';
 
 interface QuotedReply {
   sender: string;
@@ -172,194 +164,6 @@ function pruneOldest<K, V>(map: Map<K, V>, max: number): void {
 /** Yield to the event loop so bursts of signature verification never freeze clicks. */
 function yieldToMain(): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, 0));
-}
-
-interface RetryRelayState {
-  attempts: number;
-  timer: number | null;
-  done: boolean;
-  ok: boolean;
-}
-
-/**
- * Publish one signed event to many relays independently.
- * The summary resolves as soon as the first relay accepts (so UI status clears immediately),
- * while remaining relays keep retrying in the background without ever flipping status back to pending.
- * If every relay fails, status becomes failed with the first rejection reason.
- */
-export class RetryPublisher {
-  private relays: string[] = [];
-  private relayStates = new Map<string, RetryRelayState>();
-  private resultsByRelay = new Map<string, { ok: boolean; message: string }>();
-  private accepted = new Set<string>();
-  private cancelled = false;
-  private settled = false;
-  private finished = false;
-  private started = false;
-  private sentEmitted = false;
-  private resolveDone!: (summary: PublishSummary) => void;
-  readonly done: Promise<PublishSummary>;
-  readonly eventId: string;
-
-  constructor(
-    private pool: RelayPool,
-    relays: string[],
-    private event: Event,
-    private opts: { maxAttempts?: number; onStatus?: (state: OutboxState, detail: string, accepted: number, total: number) => void } = {},
-  ) {
-    for (const raw of relays) {
-      const u = normalizeRelayUrl(raw, false);
-      if (u && !this.relays.includes(u)) {
-        this.relays.push(u);
-        this.relayStates.set(u, { attempts: 0, timer: null, done: false, ok: false });
-      }
-    }
-    this.eventId = event.id;
-    this.done = new Promise((resolve) => {
-      this.resolveDone = resolve;
-    });
-  }
-
-  start(): void {
-    if (this.started || this.cancelled) return;
-    this.started = true;
-    if (!this.relays.length) {
-      this.fail('no relays configured');
-      return;
-    }
-    this.emit('pending', 'sending...');
-    for (const relay of this.relays) void this.attempt(relay);
-  }
-
-  isFinished(): boolean {
-    return this.finished;
-  }
-
-  private emit(state: OutboxState, detail: string): void {
-    this.opts.onStatus?.(state, detail, this.accepted.size, this.relays.length);
-  }
-
-  private settle(summary: PublishSummary): void {
-    if (this.settled) return;
-    this.settled = true;
-    this.resolveDone(summary);
-  }
-
-  private isPermanent(message: string): boolean {
-    return /^(blocked|invalid|pow|restricted|error:)/i.test(message) && !/timeout|disconnected|auth-required/i.test(message);
-  }
-
-  private results(): { relay: string; ok: boolean; message: string }[] {
-    return this.relays.map((relay) => {
-      const r = this.resultsByRelay.get(relay);
-      return { relay, ok: r?.ok ?? false, message: r?.message ?? 'pending' };
-    });
-  }
-
-  private fail(detail: string): void {
-    this.finished = true;
-    this.emit('failed', detail);
-    this.settle({ ok: false, accepted: 0, total: this.relays.length, detail, results: this.results() });
-  }
-
-  private async attempt(relay: string): Promise<void> {
-    const state = this.relayStates.get(relay);
-    if (!state || state.done || this.cancelled) return;
-    state.attempts++;
-    let result: { relay: string; ok: boolean; message: string };
-    try {
-      const results = await this.pool.publish([relay], this.event, DEFAULTS.publishTimeoutMs);
-      result = results[0] ?? { relay, ok: false, message: 'publish failed' };
-    } catch {
-      result = { relay, ok: false, message: 'publish failed' };
-    }
-    if (this.cancelled || state.done) return;
-    this.resultsByRelay.set(relay, { ok: result.ok, message: result.message });
-    if (result.ok || /^duplicate:/i.test(result.message)) {
-      state.done = true;
-      state.ok = true;
-      this.accepted.add(relay);
-      if (!this.sentEmitted) {
-        this.sentEmitted = true;
-        const accepted = this.accepted.size;
-        const total = this.relays.length;
-        const detail = `sent to ${accepted}/${total} relays`;
-        // Emit sent once. Background retries of slower relays must never flip the UI back to pending.
-        this.emit('sent', detail);
-        this.settle({ ok: true, accepted, total, detail, results: this.results() });
-      }
-      this.checkFinished();
-      return;
-    }
-    if (this.isPermanent(result.message) || state.attempts >= (this.opts.maxAttempts ?? 4)) {
-      state.done = true;
-      this.checkFinished();
-      return;
-    }
-    const delay = clamp(700 * 2 ** (state.attempts - 1) + randomInt(300), 500, 10_000);
-    if (!this.sentEmitted) this.emit('pending', `no relay accepted; retry ${state.attempts} in ${Math.round(delay / 1000)}s`);
-    state.timer = window.setTimeout(() => {
-      state.timer = null;
-      void this.attempt(relay);
-    }, delay);
-  }
-
-  private checkFinished(): void {
-    if (this.cancelled) return;
-    for (const relay of this.relays) {
-      if (!this.relayStates.get(relay)?.done) return;
-    }
-    this.finished = true;
-    if (this.accepted.size > 0) return;
-    const failedRelay = this.relays.find((relay) => {
-      const r = this.resultsByRelay.get(relay);
-      return !!r && !r.ok;
-    });
-    const firstFail = failedRelay ? this.resultsByRelay.get(failedRelay) : undefined;
-    const detail = failedRelay && firstFail
-      ? `${failedRelay.replace(/^wss:\/\//, '')}: ${firstFail.message || 'rejected'}`
-      : 'no relays configured';
-    this.fail(detail);
-  }
-
-  /** Manual retry: resend the exact same signed event to relays that have not accepted yet. */
-  retry(): void {
-    if (this.cancelled) return;
-    const retries: string[] = [];
-    for (const relay of this.relays) {
-      if (this.accepted.has(relay)) continue;
-      const state = this.relayStates.get(relay)!;
-      if (!state.done) continue;
-      state.done = false;
-      state.attempts = 0;
-      state.timer = null;
-      retries.push(relay);
-    }
-    if (!retries.length) return;
-    this.finished = false;
-    if (!this.sentEmitted) this.emit('pending', 'retrying...');
-    for (const relay of retries) void this.attempt(relay);
-  }
-
-  cancel(): void {
-    if (this.cancelled) return;
-    this.cancelled = true;
-    this.finished = true;
-    for (const state of this.relayStates.values()) {
-      if (state.timer !== null) {
-        clearTimeout(state.timer);
-        state.timer = null;
-      }
-    }
-    const summary: PublishSummary = {
-      ok: this.accepted.size > 0,
-      accepted: this.accepted.size,
-      total: this.relays.length,
-      detail: 'cancelled',
-      results: this.results(),
-    };
-    this.settle(summary);
-  }
 }
 
 type ComposerMode = 'normal' | 'insert' | 'command';
@@ -510,6 +314,8 @@ export class App {
   private profileQueue = new Set<string>();
   private profileFlushTimer: number | null = null;
   private profileFetchPromise: Promise<typeof import('./nostr/profileFetch')> | null = null;
+  private retryPublisherPromise: Promise<typeof import('./nostr/retryPublisher')> | null = null;
+  private rateLimitNotices = new Map<string, number>();
   private blockedProfilesQueued = false;
   private blockedProfilesForce = false;
   private npubCache = new Map<string, string>();
@@ -1382,6 +1188,7 @@ export class App {
     }
     this.suppressComposerBlur = false;
     this.pointerViewSwitchAt = 0;
+    this.rateLimitNotices.clear();
     this.blockedProfilesQueued = false;
     this.blockedProfilesForce = false;
     this.blockedProfileRequests.clear();
@@ -1643,7 +1450,15 @@ export class App {
     // (relays often emit an auth-required NOTICE before our AUTH round-trip completes), so never
     // surface that transient message as an error toast.
     if (/^auth-required/i.test(message)) return;
-    if (/auth|pow|blocked|invalid|rate/i.test(message) && this.auth) {
+    if (rateLimitRetryMs(message) !== null && this.auth) {
+      const now = Date.now();
+      if (now - (this.rateLimitNotices.get(url) ?? 0) >= 25_000) {
+        this.rateLimitNotices.set(url, now);
+        this.showToast(`${hostOf(url)} is rate-limiting requests; backing off retries.`, 'warn', 5200);
+      }
+      return;
+    }
+    if (/auth|pow|blocked|invalid/i.test(message) && this.auth) {
       this.showToast(`${hostOf(url)}: ${truncateEllipsis(message, 110)}`, 'warn', 4200);
     }
   }
@@ -3002,7 +2817,7 @@ export class App {
           finish();
         },
         onclosed: (_relay, _sub, message) => {
-          if (/auth-required/i.test(message)) return;
+          if (/auth-required/i.test(message) || rateLimitRetryMs(message) !== null) return;
           if (!finished) {
             clearTimeout(fallback);
             finish(message ? `Relay closed the channel: ${message}` : 'Relay closed the channel.');
@@ -4206,13 +4021,12 @@ export class App {
     const relays = geohashPublishRelays(g);
     const session = this.session;
     const chatRef = chat && chat.geohash === g ? chat : null;
-    void this.pool
-      .publish(relays, event)
-      .then((results) => {
+    void this.publishReliableAwait(event, relays, 2)
+      .then((summary) => {
         if (session !== this.session || !chatRef || this.channelChat !== chatRef) return;
         const stored = chatRef.messages.get(event.id);
         if (!stored) return;
-        stored.delivery = results.some((r) => r.ok) ? 'sent' : 'failed';
+        stored.delivery = summary.ok ? 'sent' : 'failed';
         this.updateChatStatusDom(chatRef, event.id);
       })
       .catch(() => {
@@ -4285,13 +4099,12 @@ export class App {
       this.updateChatStatusDom(chat, event.id);
       return 'No geohash relays are available for this channel.';
     }
-    void this.pool
-      .publish(publishRelays, event)
-      .then((results) => {
+    void this.publishReliableAwait(event, publishRelays, 2)
+      .then((summary) => {
         if (session !== this.session || this.channelChat !== chatRef) return;
         const stored = chatRef.messages.get(event.id);
         if (!stored) return;
-        stored.delivery = results.some((r) => r.ok) ? 'sent' : 'failed';
+        stored.delivery = summary.ok ? 'sent' : 'failed';
         this.updateChatStatusDom(chatRef, event.id);
       })
       .catch(() => {
@@ -4969,10 +4782,10 @@ export class App {
           'Proof-of-work mining failed for the reaction deletion.',
           GEOHASH_CHAT_MIN_POW,
         );
-        void this.pool.publish(relays, del).catch(() => undefined);
+        void this.publishReliableAwait(del, relays, 2).catch(() => undefined);
         // Compact-control clients toggle reactions by receiving the same [react:target:emoji] control again.
         const offControl = await this.buildGeoReactionControl(target, content);
-        if (offControl) void this.pool.publish(relays, offControl).catch(() => undefined);
+        if (offControl) void this.publishReliableAwait(offControl, relays, 2).catch(() => undefined);
       } else {
         const hint = relays[0] ?? this.dmEventRelayHint();
         const ev = await this.signPublicEvent(
@@ -4994,9 +4807,9 @@ export class App {
         const controlEv = await this.buildGeoReactionControl(target, content);
         this.addReactionToInfo(info, content, own, ev.id);
         this.updateReactionDom(target.id);
-        const publish = (e: Event) => this.pool!.publish(relays, e).catch(() => []);
-        const [results, controlResults] = await Promise.all([publish(ev), controlEv ? publish(controlEv) : Promise.resolve([])]);
-        if (!results.some((r) => r.ok) && !controlResults.some((r) => r.ok)) {
+        const publish = async (e: Event) => (await this.publishReliableAwait(e, relays, 2)).ok;
+        const [ok, controlOk] = await Promise.all([publish(ev), controlEv ? publish(controlEv) : Promise.resolve(false)]);
+        if (!ok && !controlOk) {
           this.removeReactionById(info, ev.id);
           this.updateReactionDom(target.id);
           this.showToast('Could not publish reaction.', 'error');
@@ -5892,7 +5705,7 @@ export class App {
           liveRelays.add(relay);
         },
         onclosed: (_relay, _sub, message) => {
-          if (session !== this.session || /auth-required/i.test(message)) return;
+          if (session !== this.session || /auth-required/i.test(message) || rateLimitRetryMs(message) !== null) return;
           this.dm.error = message ? `Relay closed the DM subscription: ${message}` : 'A relay closed the DM subscription.';
         },
       },
@@ -6795,10 +6608,16 @@ export class App {
 
   private async publishReliableAwait(event: Event, relays: string[], maxAttempts = 2): Promise<PublishSummary> {
     if (!this.pool) return { ok: false, accepted: 0, total: relays.length, detail: 'not connected', results: [] };
-    const pub = new RetryPublisher(this.pool, relays, event, { maxAttempts });
+    const pool = this.pool;
+    const { RetryPublisher } = await this.loadRetryPublisher();
+    const pub = new RetryPublisher(pool, relays, event, { maxAttempts });
     this.addTracker(pub);
     pub.start();
     return pub.done;
+  }
+
+  private loadRetryPublisher(): Promise<typeof import('./nostr/retryPublisher')> {
+    return (this.retryPublisherPromise ??= import('./nostr/retryPublisher'));
   }
 
   private addTracker(pub: RetryPublisher): void {
@@ -6953,6 +6772,7 @@ export class App {
     if (summary.ok) {
       const own = this.inboxRelays;
       if (own.length && this.pool) {
+        const { RetryPublisher } = await this.loadRetryPublisher();
         const selfPub = new RetryPublisher(this.pool, own, selfWrap, { maxAttempts: 2 });
         this.addTracker(selfPub);
         selfPub.start();
@@ -7107,6 +6927,8 @@ export class App {
       legacyWrap = null;
     }
     if (!alive()) return;
+    const { RetryPublisher } = await this.loadRetryPublisher();
+    if (!alive() || !this.pool) return;
     msg.statusDetail = 'publishing...';
     this.updateDmStatusDom(msg);
 
@@ -7659,7 +7481,7 @@ export class App {
       const action = (customAction ?? '').trim();
       if (!action) return 'Usage: :me <action>';
       if (utf8Len(action) > 500) return 'Action text is too long (max 500 bytes).';
-      const content = `* ${ownName} ${action} *`;
+      const content = `* ${action} *`;
       if (this.view === 'channel' && this.channelChat) return await this.sendChatPayload(content, { action: true });
       if (this.view === 'dms' && this.dm.activePeer) return await this.sendDmContent(this.dm.activePeer, content);
       return 'Join a channel or open a DM first.';

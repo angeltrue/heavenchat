@@ -57,6 +57,7 @@ Pass `--host 0.0.0.0` to `./start.sh` to expose the dev server on your network.
 - **Notes:** separate read-only kind-1 browser across all geohashes or a single channel.
 - **DMs:** NIP-17 encrypted messages with kind-10050/NIP-65 relay discovery, Bitchat/glub dual-format compatibility, interoperable DM reactions (standard NIP-17 kind-7 plus compact Bitchat/glub controls), click-to-load media, and historical replay that stays read.
 - **Identity and signers:** remembered random `angelNNNN` key, local key import/export, NIP-07 extension, and lazy NIP-46 remote signer.
+- **Relay rate limits:** rate-limit NOTICEs coalesce into one friendly warning per relay, rate-limited relays cool down using any retry-after hint, and publishes (chat, reactions, DMs, profiles, notes) retry with backoff instead of hot-looping or surfacing raw relay errors.
 - **Profiles:** kind-0 usernames load from built-ins, active/near relays and missing authors' NIP-65 relays, waiting until profiles resolve instead of cutting off slow relays after a fast empty response; they update Home/chat/Notes/DM rows in place, fill names when events omit an `n` tag, and blocking an unloaded profile force-refreshes its username into the blocked list. Own profile omits the redundant bottom npub/hex rows while keeping the top **Copy npub** action.
 - **Media:** metadata-stripped JPEG uploads to standard public Blossom URLs with NIP-92 `imeta` tags (displayed by other clients), click-to-load inbound/Bitchat media, public profile picture upload, and a **hide** control to unload previews again.
 - **Filters and appearance:** word filter, blocked users, NIP-13 proof-of-work (worker-mined outgoing geohash chat/reactions at ≥16 bits and DM wraps, incoming minimums), seven monochrome 24-shade schemes (default **Aperture** amber), and a scanlines/glow toggle.
@@ -74,7 +75,7 @@ Pass `--host 0.0.0.0` to `./start.sh` to expose the dev server on your network.
 | `:dms`, `:msg <npub> [text]` | Open DMs or start a DM |
 | `:notes [geohash]`, `:refresh`, `:clear` | Notes and refresh controls |
 | `:profile [npub]`, `:nick <name>`, `:block <npub>`, `:unblock <npub>`, `:blocked` | Identity and blocking |
-| `:me <action>`, `:hug [npub]`, `:slap [npub]` | Framed actions |
+| `:me <action>`, `:hug [npub]`, `:slap [npub]` | Framed actions (`:me` sends `* <action> *` without adding your username) |
 | `:settings`, `:help`, `:panic` (`:wipe`) | Settings, Help, panic wipe |
 
 ## Privacy and security

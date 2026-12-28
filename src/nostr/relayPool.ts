@@ -2,6 +2,7 @@ import type { Event, EventTemplate } from 'nostr-tools/pure';
 import type { Signer } from '../types';
 import { DEFAULTS } from '../config';
 import { normalizeRelayUrl, nowSec, randomInt, safeJsonParse } from '../utils';
+import { rateLimitRetryMs } from './rateLimit';
 
 export type RelayStatus = 'connecting' | 'connected' | 'disconnected';
 
@@ -62,6 +63,7 @@ export class RelayConnection {
   private authInFlight = false;
   private authPromise: Promise<void> | null = null;
   private resolveAuth: (() => void) | null = null;
+  private rateLimitedUntil = 0;
 
   constructor(
     url: string,
@@ -85,6 +87,7 @@ export class RelayConnection {
       if (this.ws !== ws) return;
       this.attempts = 0;
       this.authenticated = false;
+      this.rateLimitedUntil = 0;
       this.setStatus('connected');
       this.notifyOpenWaiters();
       this.resubscribeAll();
@@ -217,7 +220,16 @@ export class RelayConnection {
     for (const [subId, filters] of this.baseSubs) this.sendReq(subId, filters);
   }
 
+  private markRateLimited(message: string): void {
+    const ms = rateLimitRetryMs(message);
+    if (ms !== null) this.rateLimitedUntil = Date.now() + ms;
+  }
+
   async publish(event: Event, timeoutMs: number = DEFAULTS.publishTimeoutMs): Promise<PublishResult> {
+    const rateWait = this.rateLimitedUntil - Date.now();
+    if (rateWait > 0) {
+      return { relay: this.url, ok: false, message: `rate-limited: retry in ${Math.ceil(rateWait / 1000)}s` };
+    }
     try {
       await this.waitOpen(Math.min(timeoutMs, 2500));
       if (this.authInFlight && this.authPromise) {
@@ -276,6 +288,7 @@ export class RelayConnection {
       const ok = parsed[2] === true;
       const message = typeof parsed[3] === 'string' ? parsed[3].slice(0, 300) : '';
       if (typeof id !== 'string') return;
+      if (!ok) this.markRateLimited(message);
       if (this.authEventId && id === this.authEventId) {
         this.authEventId = null;
         this.authInFlight = false;
@@ -306,9 +319,11 @@ export class RelayConnection {
       const subId = parsed[1];
       const message = typeof parsed[2] === 'string' ? parsed[2].slice(0, 300) : '';
       if (typeof subId !== 'string') return;
+      this.markRateLimited(message);
       this.pool.dispatchClosed(this.url, subId, message);
     } else if (type === 'NOTICE') {
       const message = typeof parsed[1] === 'string' ? parsed[1].slice(0, 300) : '';
+      this.markRateLimited(message);
       this.pool.dispatchNotice(this.url, message);
     }
   }
