@@ -38,6 +38,13 @@ test('review states: random identity, Account settings, Help focus trap, offline
   const help = page.locator('.help-panel');
   await expect(help).toBeVisible();
   await expect(help).toHaveAttribute('aria-modal', 'true');
+  const helpLogo = await help.locator('.help-logo').evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return { lineRatio: parseFloat(cs.lineHeight) / parseFloat(cs.fontSize), overflow: el.scrollWidth - el.clientWidth };
+  });
+  expect(helpLogo.lineRatio).toBeLessThanOrEqual(1.05);
+  expect(helpLogo.overflow).toBeLessThanOrEqual(1);
+  expect(await page.evaluate(() => getComputedStyle(document.body, '::after').display)).toBe('none');
   expect(await page.evaluate(() => !!document.activeElement?.closest('.overlay-panel'))).toBe(true);
   for (let i = 0; i < 10; i++) {
     await page.keyboard.press('Tab');

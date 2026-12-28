@@ -36,6 +36,46 @@ test('touch flow: random boot, paste key, geohash chat sheet and hug, DMs, full-
   await page.locator('#composer-input').tap();
   await expect(page.locator('.mode-chip')).toContainText('NORMAL');
 
+  // Touch enters COMMAND through the [ : ] control and focuses the text input (opening the mobile keyboard).
+  const cmdButton = page.locator('.composer-command');
+  await expect(cmdButton).toBeVisible();
+  const cmdBox = await cmdButton.boundingBox();
+  expect(cmdBox).not.toBeNull();
+  expect(Math.min(cmdBox!.width, cmdBox!.height)).toBeGreaterThanOrEqual(43.5);
+  await cmdButton.tap();
+  await expect(page.locator('.mode-chip')).toContainText('COMMAND');
+  await expect(page.locator('.composer-indicator')).toHaveText(':');
+  await expect(page.locator('#composer-input')).toBeFocused();
+  await expect(page.locator('#composer-input')).toHaveAttribute('aria-label', 'Command line');
+  await page.locator('#composer-input').fill(':help');
+  await page.locator('#composer-input').press('Enter');
+  const helpMobile = page.locator('.help-panel');
+  await expect(helpMobile).toBeVisible({ timeout: 10_000 });
+  const helpLogoMetrics = await helpMobile.locator('.help-logo').evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return {
+      fontSize: parseFloat(cs.fontSize),
+      lineRatio: parseFloat(cs.lineHeight) / parseFloat(cs.fontSize),
+      overflow: el.scrollWidth - el.clientWidth,
+    };
+  });
+  expect(helpLogoMetrics.fontSize).toBeGreaterThanOrEqual(9);
+  expect(helpLogoMetrics.lineRatio).toBeLessThanOrEqual(1.05);
+  expect(helpLogoMetrics.overflow).toBeLessThanOrEqual(1);
+  expect(await page.evaluate(() => getComputedStyle(document.body, '::after').display)).toBe('none');
+  await helpMobile.locator('.overlay-close').tap();
+  await expect(helpMobile).toHaveCount(0);
+  await expect(page.locator('.mode-chip')).toContainText('NORMAL');
+  // The message menu trigger stays on the text line on phones (touch target is still 44px).
+  const firstChatMore = page.locator('.chat-msg .msg-more').first();
+  const moreBox = await firstChatMore.boundingBox();
+  expect(moreBox).not.toBeNull();
+  expect(moreBox!.width).toBeGreaterThanOrEqual(43.5);
+  expect(moreBox!.height).toBeGreaterThanOrEqual(43.5);
+  const firstFlowBox = (await page.locator('.chat-msg .msg-flow').first().boundingBox())!;
+  const moreCenterY = moreBox!.y + moreBox!.height / 2;
+  expect(Math.abs(moreCenterY - (firstFlowBox.y + 10))).toBeLessThanOrEqual(4);
+
   // Tap a geohash chat message → bottom sheet inside the viewport; reactions are supported.
   const bobMsg = page.locator('.chat-msg', { hasText: 'hello from the geohash room' }).first();
   await bobMsg.locator('.msg-text').tap();
@@ -63,14 +103,20 @@ test('touch flow: random boot, paste key, geohash chat sheet and hug, DMs, full-
   await expect(page.locator('#toast-root .toast')).toHaveCount(0);
   await page.locator('#composer-input').tap();
   await expect(page.locator('.mode-chip')).toContainText('NORMAL');
+  // Draft survives keyboard dismissal (blur -> NORMAL); tapping send must send it instead of re-opening INSERT.
   await page.locator('.mode-chip').tap();
   await expect(page.locator('.mode-chip')).toContainText('INSERT');
   await page.locator('#composer-input').fill('Touch message from the phone');
+  await page.locator('.top-title').tap();
+  await expect(page.locator('.mode-chip')).toContainText('NORMAL');
+  await expect(page.locator('#composer-input')).toHaveValue('Touch message from the phone');
   await page.locator('.composer-send').tap();
+  await expect(page.locator('.mode-chip')).toContainText('NORMAL');
   await expect(page.locator('#toast-root .toast')).toHaveCount(0);
   const own = page.locator('.dm-thread-pane .msg.own', { hasText: 'Touch message from the phone' });
   await expect(own).toBeVisible();
   await expect(own.locator('.dm-status')).toBeHidden({ timeout: 10_000 });
+  await expect(page.locator('#composer-input')).toHaveValue('');
   const reply = makeDmWrap(seed.identities.bob, seed.identities.me.pk, 'Live reply to the phone.');
   await pushEvent(page, reply.wrap);
   await expect(page.locator('.dm-thread-pane')).toContainText('Live reply to the phone.', { timeout: 10_000 });

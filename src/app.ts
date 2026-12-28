@@ -424,6 +424,7 @@ interface ShellRefs {
   composerReply: HTMLElement;
   composerForm: HTMLFormElement;
   composerIndicator: HTMLElement;
+  composerCommand: HTMLButtonElement;
   composerAttach: HTMLButtonElement;
   composerInput: HTMLInputElement;
   composerSend: HTMLButtonElement;
@@ -1708,6 +1709,13 @@ export class App {
       title: 'Send (Enter)',
       attrs: { 'aria-label': 'Send message' },
     });
+    const composerCommand = createEl('button', {
+      class: 'composer-command',
+      type: 'button',
+      title: 'Open command line',
+      text: ':',
+      attrs: { 'aria-label': 'Open command line' },
+    }) as HTMLButtonElement;
     const composerAttach = createEl('button', {
       class: 'composer-attach',
       type: 'button',
@@ -1724,7 +1732,7 @@ export class App {
       tabIndex: -1,
       attrs: { accept: 'image/jpeg,image/png,image/webp,image/gif,image/bmp', 'aria-label': 'Choose image file', tabindex: '-1' },
     }) as HTMLInputElement;
-    composerForm.append(composerIndicator, composerInput, composerAttach, composerSend, imageFileInput);
+    composerForm.append(composerIndicator, composerInput, composerCommand, composerAttach, composerSend, imageFileInput);
     const acPopup = createEl('div', { class: 'ac-popup', role: 'listbox', id: 'ac-popup', hidden: true, attrs: { 'aria-label': 'Suggestions' } });
     composerDock.append(composerHint, composerReply, composerForm, acPopup);
 
@@ -1770,6 +1778,7 @@ export class App {
       composerReply,
       composerForm,
       composerIndicator,
+      composerCommand,
       composerAttach,
       composerInput,
       composerSend,
@@ -1795,6 +1804,7 @@ export class App {
     content.addEventListener('keydown', (ev) => this.onContentKeyDown(ev));
     composerSend.addEventListener('pointerdown', (ev) => ev.preventDefault());
     composerAttach.addEventListener('pointerdown', (ev) => ev.preventDefault());
+    composerCommand.addEventListener('click', () => this.onComposerCommandClick());
     composerAttach.addEventListener('click', () => this.onAttachClick());
     imageFileInput.addEventListener('change', () => {
       const file = imageFileInput.files?.[0];
@@ -1818,6 +1828,21 @@ export class App {
   }
 
   // ───────────────────────────── composer display & modes ─────────────────────────────
+
+  /** Touch/mobile command entry: focuses the same text input in COMMAND mode so the keyboard opens. */
+  private onComposerCommandClick(): void {
+    if (!this.auth || !this.refs) return;
+    if (this.composerBlurTimer !== null) {
+      window.clearTimeout(this.composerBlurTimer);
+      this.composerBlurTimer = null;
+    }
+    if (this.mode === 'command') {
+      this.refs.composerInput.focus({ preventScroll: true });
+      this.updateAutocomplete();
+      return;
+    }
+    this.enterCommand('');
+  }
 
   private onModeChipClick(): void {
     if (this.composerBlurTimer !== null) {
@@ -1897,6 +1922,8 @@ export class App {
           ? 'Send encrypted image file'
           : sendState.reason;
     r.imageFileInput.disabled = attachDisabled;
+    r.composerCommand.classList.toggle('is-active', this.mode === 'command');
+    r.composerCommand.title = this.mode === 'command' ? 'Command line active' : 'Open command line';
     const modeLabel = this.mode === 'command' ? 'COMMAND' : this.mode === 'insert' ? 'INSERT' : 'NORMAL';
     r.composerIndicator.textContent = this.mode === 'command' ? ':' : '>';
     r.composerIndicator.className = `composer-indicator mode-${this.mode}`;
@@ -7454,7 +7481,7 @@ export class App {
       createEl('a', {
         class: 'help-link',
         text: hc.HELP_LINK_TEXT,
-        title: 'Placeholder repository link',
+        title: 'GitHub repository',
         attrs: { href: hc.HELP_LINK_URL, target: '_blank', rel: 'noopener noreferrer' },
       }),
     );
@@ -7482,7 +7509,7 @@ export class App {
     const cmdSec = createEl('section', { class: 'help-section help-wide' });
     const cmdFold = createEl('details', { class: 'help-fold' }) as HTMLDetailsElement;
     cmdFold.append(createEl('summary', { class: 'help-fold-summary', text: `commands (${COMMANDS.length})` }));
-    cmdFold.append(createEl('p', { class: 'help-lead', text: 'Press : in NORMAL. Commands never use /.' }));
+    cmdFold.append(createEl('p', { class: 'help-lead', text: 'Press : in NORMAL or tap [ : ]. Commands never use /.' }));
     const cmdList = createEl('div', { class: 'cmd-list' });
     for (const c of COMMANDS) {
       const row = createEl('div', { class: 'cmd-row' });
@@ -8452,19 +8479,12 @@ export class App {
 
   private onComposerSendClick(): void {
     if (!this.auth) return;
-    if (this.mode === 'command') {
-      void this.submitCommandLine();
-      return;
-    }
-    if (this.mode === 'normal') {
-      this.focusComposer();
-      return;
-    }
-    void this.submitComposer();
+    if (this.mode === 'command') void this.submitCommandLine();
+    else void this.submitComposer();
   }
 
   private async submitComposer(): Promise<void> {
-    if (this.mode !== 'insert' || !this.refs) return;
+    if (this.mode === 'command' || !this.refs) return;
     const raw = this.composerText;
     if (!raw.trim()) {
       this.showToast('Nothing to send.', 'info', 1600);
@@ -8605,7 +8625,8 @@ export class App {
     this.hideAutocomplete();
     this.renderReplyPreview();
     this.saveComposerDraft();
-    this.focusComposerInputOnly();
+    if (this.mode === 'insert') this.focusComposerInputOnly();
+    else this.renderComposerState();
     this.updateAutocomplete();
     return true;
   }

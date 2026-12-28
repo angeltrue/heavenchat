@@ -147,6 +147,13 @@ test('terminal shell: Home hub, Notes browser, geohash chat rows, ASCII menu and
   const composerOrder = await page.locator('.composer-form').evaluate((el) => Array.from(el.children).map((c) => c.id || c.className));
   expect(composerOrder.indexOf('composer-input')).toBeLessThan(composerOrder.indexOf('composer-attach'));
   expect(composerOrder.indexOf('composer-attach')).toBeLessThan(composerOrder.indexOf('composer-send'));
+  if (width <= 900) {
+    expect(composerOrder.indexOf('composer-input')).toBeLessThan(composerOrder.indexOf('composer-command'));
+    expect(composerOrder.indexOf('composer-command')).toBeLessThan(composerOrder.indexOf('composer-attach'));
+    await expect(page.locator('.composer-command')).toBeVisible();
+  } else {
+    await expect(page.locator('.composer-command')).toBeHidden();
+  }
   const chatOrder = await page.locator('.chat-msg').first().evaluate((el) => {
     const kids = Array.from(el.querySelector<HTMLElement>('.msg-flow')!.children) as HTMLElement[];
     return { text: kids.findIndex((k) => k.classList.contains('msg-text')), time: kids.findIndex((k) => k.classList.contains('msg-time')) };

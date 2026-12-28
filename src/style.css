@@ -1109,6 +1109,56 @@ svg,
   white-space: nowrap;
 }
 
+/* Touch/mobile command-line trigger; desktop enters COMMAND with the : key. */
+.composer-command {
+  display: none;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  min-height: 26px;
+  padding: 0 0.2ch;
+  border: 0;
+  background: transparent;
+  color: var(--amber-soft);
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+  touch-action: manipulation;
+}
+
+.composer-command::before {
+  content: "[" / "";
+  color: var(--dim);
+}
+
+.composer-command::after {
+  content: "]" / "";
+  color: var(--dim);
+}
+
+.composer-command.is-active {
+  color: var(--amber-bright);
+}
+
+.composer-command:hover,
+.composer-command:focus-visible {
+  background: var(--amber-bright);
+  color: var(--bg);
+  outline: none;
+}
+
+.composer-command:hover::before,
+.composer-command:hover::after,
+.composer-command:focus-visible::before,
+.composer-command:focus-visible::after {
+  color: var(--bg);
+}
+
+.composer-command:active {
+  opacity: 0.75;
+}
+
 .composer-attach::before {
   content: "[" / "";
   color: var(--dim);
@@ -3744,9 +3794,16 @@ body:has(.overlay-backdrop) #toast-root {
   color: var(--amber-bright);
   font-family: var(--mono);
   font-size: 10px;
-  line-height: 1.15;
+  line-height: 1;
+  letter-spacing: 0;
+  font-variant-ligatures: none;
   white-space: pre;
   text-shadow: var(--glow);
+}
+
+/* Keep the dense block-art logo crisp instead of moire-striped on small/high-DPR screens. */
+body:has(.help-panel)::after {
+  display: none;
 }
 
 .help-tagline {
@@ -3846,6 +3903,14 @@ body:has(.overlay-backdrop) #toast-root {
     min-height: 44px;
     padding: 0 0.4ch;
     font-size: 12px;
+  }
+
+  .composer-command {
+    display: inline-flex;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 0.4ch;
+    font-size: 14px;
   }
 
   .file-pick-row .btn {
@@ -4010,7 +4075,8 @@ body:has(.overlay-backdrop) #toast-root {
 
   .msg-more {
     right: 0;
-    top: -1px;
+    /* Center the 44px touch target's glyph on the first text line (not the row bottom). */
+    top: calc((19.5px - 44px) / 2);
     width: 44px;
     height: 44px;
     line-height: 44px;
@@ -4238,6 +4304,16 @@ body:has(.overlay-backdrop) #toast-root {
   }
 }
 
+@media (hover: none), (pointer: coarse) {
+  .composer-command {
+    display: inline-flex;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 0.4ch;
+    font-size: 14px;
+  }
+}
+
 @media (hover: hover) {
   .msg-more {
     opacity: 0.4;
@@ -4287,7 +4363,9 @@ body:has(.overlay-backdrop) #toast-root {
   }
 
   .help-logo {
-    font-size: 7.2px;
+    font-size: clamp(9px, 2.85vw, 11px);
+    line-height: 1;
+    text-shadow: none;
   }
 
   .user-row {

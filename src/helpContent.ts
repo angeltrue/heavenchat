@@ -8,8 +8,8 @@ export const HELP_LOGO = [
 ].join('\n');
 
 export const HELP_TAGLINE = 'The future is distributed. You are the network.';
-export const HELP_LINK_TEXT = 'github.com/yourname/heaven';
-export const HELP_LINK_URL = 'https://github.com/yourname/heaven';
+export const HELP_LINK_TEXT = 'github.com/angeltrue/heavenchat';
+export const HELP_LINK_URL = 'https://github.com/angeltrue/heavenchat';
 
 export interface HelpKey {
   keys: string;
@@ -18,7 +18,7 @@ export interface HelpKey {
 
 export const NORMAL_KEYS: HelpKey[] = [
   { keys: 'i / a', action: 'Enter INSERT mode and focus the input line' },
-  { keys: ':', action: 'Open the command line' },
+  { keys: ':', action: 'Open the command line (or tap [ : ] on touch screens)' },
   { keys: 'j / k', action: 'Scroll one line down / up' },
   { keys: 'gg / G', action: 'Jump to the top / bottom' },
   { keys: 'Ctrl+d / Ctrl+u', action: 'Scroll half a page down / up' },

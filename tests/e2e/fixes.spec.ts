@@ -626,7 +626,7 @@ test('Own profile picture, decluttered settings folds, Help ASCII logo + GitHub 
   await page.locator('.overlay-close').click();
   await dismissToast(page);
 
-  // Help is simpler: ASCII logo, futuristic tagline, GitHub placeholder link, folded commands only.
+  // Help is simpler: ASCII logo, futuristic tagline, GitHub link, folded commands only.
   await page.locator('.footer-nav .nav-btn[aria-label="Help"]').click();
   const help = page.locator('.help-panel');
   await expect(help).toBeVisible();
@@ -634,8 +634,8 @@ test('Own profile picture, decluttered settings folds, Help ASCII logo + GitHub 
   await expect(help.locator('.help-tagline')).toHaveText('The future is distributed. You are the network.');
   await expect(help).not.toContainText('monochrome geohash chat');
   const link = help.locator('.help-link');
-  await expect(link).toHaveText('github.com/yourname/heaven');
-  await expect(link).toHaveAttribute('href', 'https://github.com/yourname/heaven');
+  await expect(link).toHaveText('github.com/angeltrue/heavenchat');
+  await expect(link).toHaveAttribute('href', 'https://github.com/angeltrue/heavenchat');
   await expect(help.locator('details.help-fold')).toHaveCount(1);
   await expect(help.locator('.cmd-row')).toHaveCount(21);
   await expect(help).not.toContainText('troubleshooting');
