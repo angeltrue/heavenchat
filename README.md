@@ -52,8 +52,8 @@ Pass `--host 0.0.0.0` to `./start.sh` to expose the dev server on your network.
 
 ## Features
 
-- **Home:** live all-geohash feed from 55 built-in relays plus 210 bundled geo relays (234 unique URLs), with bounded 3-day local history and a 300-row DOM cap.
-- **Geohash chat:** kind-20000/20001 events on the 15 closest geo relays plus built-ins; replies, reactions, mentions, clickable `#geohash` links, users roster, and click-to-load media.
+- **Home:** live all-geohash feed from 55 built-in relays plus 210 bundled geo relays (234 unique URLs), with a bounded overflow backlog so bursts do not drop live messages, bounded 3-day local history, a 300-row DOM cap, and highlighted own messages.
+- **Geohash chat:** kind-20000/20001 events on the 15 closest geo relays plus built-ins; replies, NIP-25 and compact `[react:<id8>:<emoji>]` reactions, mentions, clickable `#geohash` links, users roster, click-to-load media, and `[show]`/`[hide]` expansion for long messages (>300 chars) across Home, chat, Notes and DMs.
 - **Notes:** separate read-only kind-1 browser across all geohashes or a single channel.
 - **DMs:** NIP-17 encrypted messages with kind-10050/NIP-65 relay discovery, Bitchat/glub dual-format compatibility, click-to-load media, and historical replay that stays read.
 - **Identity and signers:** remembered random `angelNNNN` key, local key import/export, NIP-07 extension, and lazy NIP-46 remote signer.
@@ -79,7 +79,7 @@ Pass `--host 0.0.0.0` to `./start.sh` to expose the dev server on your network.
 ## Privacy and security
 
 - Static client with fixed relay URLs in `src/config.ts`; no backend, accounts, cookies, analytics, or telemetry.
-- Local keys are stored in `localStorage` (`heaven:identity:v1`) so the remembered identity survives reloads. Panic wipe clears keys, drafts, decrypted DMs, storage, workers, subscriptions, and reloads a fresh identity. Decrypted DMs and drafts are memory-only.
+- Local keys are encrypted at rest: `localStorage` (`heaven:identity:v1`) holds only an AES-GCM envelope (`v:2`, random IV, ciphertext) whose non-extractable `CryptoKey` lives in IndexedDB `heaven-vault`/`keys`/`identity`, so the remembered identity survives reloads without storing secret material in plaintext. Legacy plaintext records are migrated and removed on boot; if secure storage is unavailable the key stays session-only and nothing plaintext is persisted. Panic wipe clears the vault key, storage, drafts, decrypted DMs, workers, subscriptions, and reloads a fresh identity. Decrypted DMs and drafts are memory-only.
 - Strict production CSP is injected at build time and mirrored in `public/_headers` for hosts that support custom headers. All DOM is built with safe DOM APIs; media loads only on click.
 - Public geohash history is stored locally under `heaven:geochat:v1` for 3 days. DMs are never persisted.
 

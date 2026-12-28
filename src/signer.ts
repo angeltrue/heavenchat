@@ -4,7 +4,6 @@ import * as nip44 from 'nostr-tools/nip44';
 import type { LegacyDecryptCapable, LegacyEncryptCapable, Signer, SignerKind } from './types';
 import { DEFAULTS } from './config';
 import { validateSignedEventForTemplate } from './nostr/validate';
-import { deriveGeohashIdentity } from './nostr/geohashChat';
 import { hexToUint8, isValidPubkeyHex, nowSec, utf8Len } from './utils';
 
 interface EventTemplateLike {
@@ -153,12 +152,6 @@ export class LocalSigner implements Signer, LegacyDecryptCapable, LegacyEncryptC
 
   exportNsec(): string {
     return nip19.nsecEncode(this.key());
-  }
-
-  /** Derive a deterministic local signer from this secret key. */
-  deriveGeohashSigner(geohash: string): LocalSigner {
-    const derived = deriveGeohashIdentity(this.key(), geohash);
-    return new LocalSigner(derived.secretKey, 'local');
   }
 
   async close(): Promise<void> {

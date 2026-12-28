@@ -218,6 +218,24 @@ export async function installFakeRelay(page: Page, seedEvents: unknown[], opts: 
           if (!state.events.some((e) => e.id === ev.id)) state.events.push(ev);
           for (const c of state.connections) c.deliverUnscoped(ev);
         },
+        pushCollectorBurst(events: any[]) {
+          let target: any = null;
+          let subId = '';
+          for (const c of Array.from(state.connections) as any[]) {
+            if (c.readyState !== 1) continue;
+            for (const [id, filters] of c.subs) {
+              if ((filters as any[]).some((f) => Array.isArray(f.kinds) && f.kinds.includes(20000) && !f['#g'])) {
+                target = c;
+                subId = id;
+                break;
+              }
+            }
+            if (target) break;
+          }
+          if (!target) return false;
+          for (const ev of events) target.onmessage?.({ data: JSON.stringify(['EVENT', subId, ev]) });
+          return true;
+        },
         events: () => state.events.slice(),
         published: () => state.published.slice(),
         authEvents: () => state.authEvents.slice(),

@@ -32,6 +32,32 @@ test('PANIC hidden in the logo (3 clicks + confirm), Ctrl+Shift+X and ZQ wipe lo
   const firstHandle = await page.locator('.mini-name').innerText();
   const firstIdentity = await page.evaluate(() => localStorage.getItem('heaven:identity:v1'));
   expect(firstIdentity).toBeTruthy();
+  const sealed = JSON.parse(firstIdentity!);
+  expect(sealed).toMatchObject({ v: 2 });
+  expect(typeof sealed.iv).toBe('string');
+  expect(typeof sealed.ct).toBe('string');
+  expect(firstIdentity).not.toContain('nsec');
+  const vaultKey = await page.evaluate(async () => {
+    return await new Promise<{ type: string; extractable: boolean; algorithm: string } | null>((resolve) => {
+      const open = indexedDB.open('heaven-vault', 1);
+      open.onerror = () => resolve(null);
+      open.onsuccess = () => {
+        const db = open.result;
+        const tx = db.transaction('keys', 'readonly');
+        const get = tx.objectStore('keys').get('identity');
+        get.onsuccess = () => {
+          const key = get.result as CryptoKey | undefined;
+          db.close();
+          resolve(key ? { type: key.type, extractable: key.extractable, algorithm: key.algorithm.name } : null);
+        };
+        get.onerror = () => {
+          db.close();
+          resolve(null);
+        };
+      };
+    });
+  });
+  expect(vaultKey).toEqual({ type: 'secret', extractable: false, algorithm: 'AES-GCM' });
   await expect(page.locator('.lock-btn')).toHaveCount(0);
   await expect(page.locator('.panic-btn')).toHaveCount(0);
 
@@ -67,6 +93,38 @@ test('PANIC hidden in the logo (3 clicks + confirm), Ctrl+Shift+X and ZQ wipe lo
   const secondIdentity = await page.evaluate(() => localStorage.getItem('heaven:identity:v1'));
   expect(secondIdentity).toBeTruthy();
   expect(secondIdentity).not.toBe(firstIdentity);
+  expect(JSON.parse(secondIdentity!)).toMatchObject({ v: 2 });
+  expect(secondIdentity).not.toContain('nsec');
+  // Panic clears the vault key, so the old ciphertext cannot be decrypted with the new key.
+  const oldDecryptable = await page.evaluate(async (oldSealed) => {
+    const key = await new Promise<CryptoKey | null>((resolve) => {
+      const open = indexedDB.open('heaven-vault', 1);
+      open.onerror = () => resolve(null);
+      open.onsuccess = () => {
+        const db = open.result;
+        const tx = db.transaction('keys', 'readonly');
+        const get = tx.objectStore('keys').get('identity');
+        get.onsuccess = () => {
+          const found = get.result as CryptoKey | undefined;
+          db.close();
+          resolve(found ?? null);
+        };
+        get.onerror = () => {
+          db.close();
+          resolve(null);
+        };
+      };
+    });
+    if (!key) return false;
+    try {
+      const b64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+      await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(oldSealed.iv) }, key, b64(oldSealed.ct));
+      return true;
+    } catch {
+      return false;
+    }
+  }, { iv: sealed.iv, ct: sealed.ct });
+  expect(oldDecryptable).toBe(false);
   expect(await page.evaluate(() => Object.keys(localStorage).every((k) => k === 'heaven:identity:v1' || k === 'heaven:geochat:v1'))).toBe(true);
   expect(await page.evaluate(() => Object.keys(sessionStorage))).toEqual([]);
   expect(await page.locator('body').innerText()).not.toContain(firstHandle);
@@ -98,6 +156,62 @@ test('PANIC hidden in the logo (3 clicks + confirm), Ctrl+Shift+X and ZQ wipe lo
   expect(await page.evaluate(() => localStorage.getItem('heaven:identity:v1'))).not.toBe(identityBeforeZq);
   expect(await page.evaluate(() => Object.keys(localStorage).every((k) => k === 'heaven:identity:v1' || k === 'heaven:geochat:v1'))).toBe(true);
   expect(errors).toEqual([]);
+});
+
+test('Legacy plaintext identity migrates to encrypted storage and restores the same key across reloads', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'desktop flow');
+  const alice = buildSeed().identities.alice;
+  await installFakeRelay(page, []);
+  await page.addInitScript((nsec) => {
+    if (sessionStorage.getItem('__legacy_seeded')) return;
+    sessionStorage.setItem('__legacy_seeded', '1');
+    localStorage.setItem('heaven:identity:v1', JSON.stringify({ v: 1, nsec, kind: 'local', name: 'Legacy' }));
+  }, alice.nsec);
+  await bootFresh(page);
+  const handle = `Legacy#${alice.pk.slice(-4)}`;
+  await expect(page.locator('.mini-name')).toHaveText(handle, { timeout: 10_000 });
+  await expect.poll(async () => {
+    const raw = await page.evaluate(() => localStorage.getItem('heaven:identity:v1') || '');
+    try {
+      return JSON.parse(raw).v === 2 && !raw.includes('nsec') ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  }).not.toBeNull();
+  const migrated = await page.evaluate(() => localStorage.getItem('heaven:identity:v1'));
+  expect(migrated).not.toContain(alice.nsec);
+  expect(migrated).not.toContain('nsec');
+  await openSettings(page, 'account');
+  await expect(page.locator('.identity-card')).toContainText('local key · saved locally');
+  await expect(page.locator('.id-npub')).toHaveText(alice.npub);
+  await page.locator('.overlay-close').click();
+  // The encrypted envelope decrypts across reloads to the same published key.
+  await page.reload();
+  await expect(page.locator('.app-shell')).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator('.mini-name')).toHaveText(handle, { timeout: 10_000 });
+  const afterReload = await page.evaluate(() => localStorage.getItem('heaven:identity:v1'));
+  expect(JSON.parse(afterReload!).v).toBe(2);
+  expect(afterReload).not.toContain('nsec');
+});
+
+test('Without secure storage the local identity stays session-only and plaintext is removed', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'desktop flow');
+  const alice = buildSeed().identities.alice;
+  await installFakeRelay(page, []);
+  await page.addInitScript(() => {
+    IDBFactory.prototype.open = function () {
+      throw new Error('secure storage blocked');
+    };
+  });
+  await page.addInitScript((nsec) => {
+    localStorage.setItem('heaven:identity:v1', JSON.stringify({ v: 1, nsec, kind: 'local', name: 'Legacy' }));
+  }, alice.nsec);
+  await bootFresh(page);
+  await expect(page.locator('.mini-name')).toHaveText(`Legacy#${alice.pk.slice(-4)}`, { timeout: 10_000 });
+  await expect.poll(async () => await page.evaluate(() => localStorage.getItem('heaven:identity:v1'))).toBeNull();
+  expect(await page.evaluate(() => Object.values(localStorage).join('\n'))).not.toContain(alice.nsec);
+  await openSettings(page, 'account');
+  await expect(page.locator('.identity-card')).toContainText('local key · session only');
 });
 
 test('default key publishes a consolidated angel kind-0 profile; NIP-07 extension connects and posts geohash chat via Vim keys', async ({ page }, testInfo) => {

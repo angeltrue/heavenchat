@@ -96,15 +96,7 @@ import {
   type StoredChatMessage,
 } from './nostr/geohashChat';
 import { passesPowThreshold, minePowTag, MiningCancelledError } from './nostr/powCore';
-import {
-  buildBitchatLegacyPeerWrap,
-  buildRumor,
-  buildWrapsForRumor,
-  participantForRumor,
-  unwrapLegacyWrap,
-  unwrapStandardWrap,
-  type Rumor,
-} from './nostr/dm';
+import type { BuiltWraps, Rumor } from './nostr/dm';
 import { extractMedia, isStandaloneMediaMarker, mediaTypeLabel, type MediaAttachment } from './nostr/media';
 import {
   canExportSecret,
@@ -156,6 +148,8 @@ function parseQuotedReply(content: string): QuotedReply | null {
   if (!sender || !snippet || !body) return null;
   return { sender, snippet, body };
 }
+
+const MESSAGE_PREVIEW_CHARS = 300;
 
 function cleanReplySender(raw: string): string {
   let s = raw.replace(/[\r\n]+/g, ' ');
@@ -460,6 +454,8 @@ export class App {
   private prefsNotice: string | undefined;
 
   private auth: AuthState | null = null;
+  private identityStoredSecure = false;
+  private identityPersistVersion = 0;
   private session = 0;
   private sessionStartedAt = 0;
   private pool: RelayPool | null = null;
@@ -482,6 +478,7 @@ export class App {
   private geoGlobalTimer: number | null = null;
   private geoGlobalSeen = new Set<string>();
   private geoIngestQueue: { raw: unknown; geohash: string }[] = [];
+  private geoIngestBacklog = new Map<string, { raw: unknown; geohash: string }>();
   private geoIngestPending = new Set<string>();
   private geoIngestTimer: number | null = null;
   private geoScanInFlight = false;
@@ -518,12 +515,17 @@ export class App {
   private reactionPending = new Set<string>();
   private publicPendingReactionEvents = new Map<string, Event[]>();
   private geoReactions = new Map<string, ReactionInfo>();
+  private compactReactions = new Map<string, { active: boolean; eventId?: string }>();
+  private seenGeoControlIds = new Set<string>();
+  private pendingGeoControls: { target: string; emoji: string; pubkey: string; eventId: string }[] = [];
+  private expandedMessageIds = new Set<string>();
   private homeReactionSubs: PoolSub[] = [];
   private homeReactionSubscribed = new Set<string>();
   private homeReactionWanted = new Map<string, string>();
   private homeReactionTimer: number | null = null;
   private homeReactionFlushed = false;
 
+  private dmModulePromise: Promise<typeof import('./nostr/dm')> | null = null;
   private dm: DmRuntime = {
     convs: new Map(),
     activePeer: null,
@@ -610,29 +612,55 @@ export class App {
     this.attachGlobalListeners();
     this.updateIdentityEnvironment();
     // Restore the remembered local identity when present, otherwise generate and remember a random one.
-    this.startSessionFromStoredIdentity();
+    void this.startSessionFromStoredIdentity();
   }
 
-  private startSessionFromStoredIdentity(): void {
-    if (this.restoreStoredIdentity()) return;
+  private async startSessionFromStoredIdentity(): Promise<void> {
+    try {
+      if (await this.restoreStoredIdentity()) return;
+    } catch {
+      // Fall through to a fresh random session if secure storage could not be read.
+    }
     this.startFreshRandomSession();
   }
 
-  private restoreStoredIdentity(): boolean {
+  private async restoreStoredIdentity(): Promise<boolean> {
     const res = storageGet(this.storage, STORAGE_KEYS.identity);
     if (!res.ok || !res.value) return false;
-    const parsed = safeJsonParse(res.value) as { nsec?: unknown; name?: unknown; kind?: unknown } | null;
-    if (!parsed || typeof parsed.nsec !== 'string') {
+    const parsed = safeJsonParse(res.value) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== 'object') {
       storageRemove(this.storage, STORAGE_KEYS.identity);
       return false;
     }
-    const key = parseSecretKey(parsed.nsec);
+    let identity: Record<string, unknown> | null = null;
+    let legacyPlaintext = false;
+    if (parsed.v === 2 && typeof parsed.iv === 'string' && typeof parsed.ct === 'string') {
+      try {
+        const secure = await import('./secureStore');
+        const plain = await secure.openIdentity(parsed.iv, parsed.ct);
+        const decrypted = plain ? safeJsonParse(plain) : null;
+        if (decrypted && typeof decrypted === 'object') identity = decrypted as Record<string, unknown>;
+      } catch {
+        identity = null;
+      }
+    } else if (typeof parsed.nsec === 'string') {
+      // Migrate legacy plaintext storage to encrypted storage; drop the plaintext before any await.
+      identity = { ...parsed };
+      legacyPlaintext = true;
+      storageRemove(this.storage, STORAGE_KEYS.identity);
+    }
+    if (!identity || typeof identity.nsec !== 'string') {
+      storageRemove(this.storage, STORAGE_KEYS.identity);
+      return false;
+    }
+    const key = parseSecretKey(identity.nsec);
+    identity.nsec = '';
     if (!key) {
       storageRemove(this.storage, STORAGE_KEYS.identity);
       return false;
     }
-    const kind = parsed.kind === 'local' ? 'local' : 'generated';
-    const name = normalizeNickname(typeof parsed.name === 'string' ? parsed.name : '');
+    const kind = identity.kind === 'local' ? 'local' : 'generated';
+    const name = normalizeNickname(typeof identity.name === 'string' ? identity.name : '');
     let signer: LocalSigner;
     try {
       signer = new LocalSigner(key.secretKey, kind);
@@ -643,25 +671,58 @@ export class App {
     }
     wipeBytes(key.secretKey);
     key.nsec = '';
-    void this.adoptSigner(signer, { defaultName: name && name !== 'anon' ? name : undefined }).catch(() => undefined);
+    this.identityStoredSecure = !legacyPlaintext;
+    try {
+      await this.adoptSigner(signer, { defaultName: name && name !== 'anon' ? name : undefined, persistIdentity: legacyPlaintext });
+    } catch {
+      // Signer adoption falls back to the gate; avoid unhandled rejection.
+    }
     return true;
   }
 
-  private persistLocalIdentity(signer: LocalSigner, name?: string): void {
-    if (!this.storage) return;
+  private async persistLocalIdentity(signer: LocalSigner, name?: string): Promise<boolean> {
+    if (!this.storage) {
+      this.identityStoredSecure = false;
+      return false;
+    }
+    const version = ++this.identityPersistVersion;
+    let payload = '';
     try {
-      const nsec = signer.exportNsec();
       const cleanName = normalizeNickname(name ?? '');
-      const payload = { v: 1, nsec, kind: signer.kind, ...(cleanName && cleanName !== 'anon' ? { name: cleanName } : {}) };
-      storageSet(this.storage, STORAGE_KEYS.identity, JSON.stringify(payload));
+      payload = JSON.stringify({ nsec: signer.exportNsec(), kind: signer.kind, ...(cleanName && cleanName !== 'anon' ? { name: cleanName } : {}) });
+      const secure = await import('./secureStore');
+      const sealed = await secure.sealIdentity(payload);
+      if (version !== this.identityPersistVersion) return false;
+      const ok = storageSet(this.storage, STORAGE_KEYS.identity, JSON.stringify({ v: 2, iv: sealed.iv, ct: sealed.ct }));
+      this.identityStoredSecure = ok;
+      if (!ok) storageRemove(this.storage, STORAGE_KEYS.identity);
+      return ok;
     } catch {
-      // Best effort: the session still works in memory if storage is unavailable.
+      if (version === this.identityPersistVersion) {
+        this.identityStoredSecure = false;
+        storageRemove(this.storage, STORAGE_KEYS.identity);
+      }
+      return false;
+    } finally {
+      payload = '';
+    }
+  }
+
+  private async clearPersistedIdentity(): Promise<void> {
+    this.identityPersistVersion++;
+    this.identityStoredSecure = false;
+    storageRemove(this.storage, STORAGE_KEYS.identity);
+    try {
+      const secure = await import('./secureStore');
+      await secure.clearVault();
+    } catch {
+      // ignore
     }
   }
 
   private updatePersistedIdentityName(name: string): void {
     if (!this.auth || !(this.auth.signer instanceof LocalSigner)) return;
-    this.persistLocalIdentity(this.auth.signer, name);
+    void this.persistLocalIdentity(this.auth.signer, name);
   }
 
   // ───────────────────────────── preferences & storage ─────────────────────────────
@@ -1011,7 +1072,7 @@ export class App {
     }
   }
 
-  private async adoptSigner(signer: Signer, opts: { defaultName?: string; notice?: string } = {}): Promise<void> {
+  private async adoptSigner(signer: Signer, opts: { defaultName?: string; notice?: string; persistIdentity?: boolean } = {}): Promise<void> {
     let pubkey: string;
     try {
       pubkey = await signer.getPublicKey();
@@ -1072,8 +1133,11 @@ export class App {
       localKey: signer.kind === 'local' || signer.kind === 'generated',
       defaultName: opts.defaultName,
     };
-    if (signer instanceof LocalSigner) this.persistLocalIdentity(signer, opts.defaultName);
-    else storageRemove(this.storage, STORAGE_KEYS.identity);
+    if (signer instanceof LocalSigner) {
+      if (opts.persistIdentity !== false) await this.persistLocalIdentity(signer, opts.defaultName);
+    } else {
+      await this.clearPersistedIdentity();
+    }
     this.enterSession();
     if (opts.notice) this.showToast(opts.notice, 'info', 4200);
   }
@@ -1303,6 +1367,7 @@ export class App {
       this.geoIngestTimer = null;
     }
     this.geoIngestQueue = [];
+    this.geoIngestBacklog.clear();
     this.geoIngestPending.clear();
     this.geoScanInFlight = false;
     this.homeRefreshDirty = false;
@@ -1377,6 +1442,10 @@ export class App {
     this.reactionPending.clear();
     this.publicPendingReactionEvents.clear();
     this.geoReactions.clear();
+    this.compactReactions.clear();
+    this.seenGeoControlIds.clear();
+    this.pendingGeoControls = [];
+    this.expandedMessageIds.clear();
     this.closeHomeReactionSubs();
     this.notesRefreshing = false;
   }
@@ -2218,6 +2287,7 @@ export class App {
     else list.push(record);
     list = pruneStoredChatMessages(list, nowSec());
     this.geoHistory.set(geohash, list);
+    this.resolvePendingGeoControls(msg.id);
     this.scheduleGeoHistoryPersist();
     if (existing < 0) {
       const stored = list.find((m) => m.id === record.id);
@@ -2356,9 +2426,16 @@ export class App {
     for (const gh of geohashes) {
       if (this.geoHistory.get(gh)?.some((m) => m.id === r.id)) return;
     }
-    if (this.geoIngestQueue.length >= 2000) return; // bounded queue: drop under flood rather than freeze
-    this.geoIngestPending.add(r.id);
-    this.geoIngestQueue.push({ raw, geohash: geohashes[0]! });
+    const item = { raw, geohash: geohashes[0]! };
+    if (this.geoIngestQueue.length >= 2000) {
+      // Keep a bounded overflow backlog instead of dropping live messages from geo relays.
+      if (this.geoIngestBacklog.size >= 5000) return;
+      this.geoIngestPending.add(r.id);
+      this.geoIngestBacklog.set(r.id, item);
+    } else {
+      this.geoIngestPending.add(r.id);
+      this.geoIngestQueue.push(item);
+    }
     if (this.geoIngestTimer === null) {
       this.geoIngestTimer = window.setTimeout(() => {
         this.geoIngestTimer = null;
@@ -2367,45 +2444,71 @@ export class App {
     }
   }
 
+  private markGeoGlobalSeen(id: string): void {
+    if (this.geoGlobalSeen.size > 20000) {
+      let drop = 5000;
+      for (const seenId of this.geoGlobalSeen) {
+        this.geoGlobalSeen.delete(seenId);
+        if (--drop <= 0) break;
+      }
+    }
+    this.geoGlobalSeen.add(id);
+  }
+
+  private clearGeoIngest(): void {
+    this.geoIngestQueue = [];
+    this.geoIngestBacklog.clear();
+    this.geoIngestPending.clear();
+  }
+
   /** Time-sliced signature verification/ingestion so relay bursts never block the UI. */
   private pumpGeoIngest(): void {
     if (!this.auth) {
-      this.geoIngestQueue = [];
-      this.geoIngestPending.clear();
+      this.clearGeoIngest();
       return;
     }
-    const batch: ParsedGeohashChatEvent[] = [];
-    const deadline = performance.now() + 8;
-    while (this.geoIngestQueue.length) {
-      if (batch.length && performance.now() >= deadline) break;
-      const item = this.geoIngestQueue.shift()!;
-      const rid = (item.raw as { id?: unknown }).id;
-      if (typeof rid === 'string') this.geoIngestPending.delete(rid);
-      if (typeof rid !== 'string' || this.geoGlobalSeen.has(rid)) continue;
-      const parsed = parseGeohashChatEvent(item.raw, {
-        geohash: item.geohash,
-        publicMinBits: this.settings.pow.publicMin,
-        blocked: this.blocked,
-      });
-      if (!parsed || parsed.kind !== 'message') continue;
-      if (this.geoGlobalSeen.size > 20000) {
-        let drop = 5000;
-        for (const id of this.geoGlobalSeen) {
-          this.geoGlobalSeen.delete(id);
-          if (--drop <= 0) break;
+    try {
+      if (this.geoIngestQueue.length < 500 && this.geoIngestBacklog.size) {
+        let move = 2000 - this.geoIngestQueue.length;
+        for (const [id, item] of this.geoIngestBacklog) {
+          this.geoIngestQueue.push(item);
+          this.geoIngestBacklog.delete(id);
+          if (--move <= 0) break;
         }
       }
-      this.geoGlobalSeen.add(parsed.id);
-      batch.push(parsed);
-    }
-    if (batch.length) this.commitGlobalBatch(batch);
-    if (this.geoIngestQueue.length) {
-      this.geoIngestTimer = window.setTimeout(() => {
-        this.geoIngestTimer = null;
-        this.pumpGeoIngest();
-      }, 0);
-    } else if (this.homeRefreshDirty) {
-      this.scheduleHomeRefresh();
+      const batch: ParsedGeohashChatEvent[] = [];
+      const deadline = performance.now() + 8;
+      while (this.geoIngestQueue.length) {
+        if (batch.length && performance.now() >= deadline) break;
+        const item = this.geoIngestQueue.shift()!;
+        const rid = (item.raw as { id?: unknown }).id;
+        if (typeof rid === 'string') this.geoIngestPending.delete(rid);
+        if (typeof rid !== 'string' || this.geoGlobalSeen.has(rid)) continue;
+        const parsed = parseGeohashChatEvent(item.raw, {
+          geohash: item.geohash,
+          publicMinBits: this.settings.pow.publicMin,
+          blocked: this.blocked,
+        });
+        if (!parsed || parsed.kind !== 'message') continue;
+        batch.push(parsed);
+      }
+      if (batch.length) {
+        this.commitGlobalBatch(batch);
+        for (const parsed of batch) this.markGeoGlobalSeen(parsed.id);
+      }
+    } catch {
+      // One malformed batch must never stall the ingest loop or hide later messages.
+    } finally {
+      if (!this.auth) {
+        this.clearGeoIngest();
+      } else if (this.geoIngestQueue.length || this.geoIngestBacklog.size) {
+        this.geoIngestTimer = window.setTimeout(() => {
+          this.geoIngestTimer = null;
+          this.pumpGeoIngest();
+        }, 0);
+      } else if (this.homeRefreshDirty) {
+        this.scheduleHomeRefresh();
+      }
     }
   }
 
@@ -2414,12 +2517,17 @@ export class App {
     const cutoff = now - GEO_CHAT_RETENTION_SECS;
     const touched = new Set<string>();
     const homeNew: { geohash: string; record: StoredChatMessage }[] = [];
+    const controls: { target: string; emoji: string; pubkey: string; eventId: string }[] = [];
     const open = this.channelChat;
     for (const parsed of batch) {
       if (parsed.created_at < cutoff) continue;
       const geohashes = geohashTagsOf(parsed.raw.tags);
       if (open && geohashes.includes(open.geohash)) this.ingestChannelEvent(open, parsed);
-      if (parseReactionControl(parsed.content)) continue;
+      const control = parseReactionControl(parsed.content);
+      if (control) {
+        controls.push({ ...control, pubkey: parsed.pubkey, eventId: parsed.id });
+        continue;
+      }
       const record: StoredChatMessage = {
         id: parsed.id,
         pubkey: parsed.pubkey,
@@ -2440,25 +2548,28 @@ export class App {
         homeNew.push({ geohash: gh, record });
       }
     }
-    if (!touched.size) return;
-    for (const gh of touched) {
-      const list = this.geoHistory.get(gh) ?? [];
-      const pruned = pruneStoredChatMessages(list, now);
-      if (pruned.length) this.geoHistory.set(gh, pruned);
-      else this.geoHistory.delete(gh);
+    if (touched.size) {
+      for (const gh of touched) {
+        const list = this.geoHistory.get(gh) ?? [];
+        const pruned = pruneStoredChatMessages(list, now);
+        if (pruned.length) this.geoHistory.set(gh, pruned);
+        else this.geoHistory.delete(gh);
+      }
+      this.scheduleGeoHistoryPersist();
     }
-    this.scheduleGeoHistoryPersist();
+    for (const item of homeNew) this.resolvePendingGeoControls(item.record.id);
+    for (const c of controls) this.applyGeoControl(c);
     if (homeNew.length) this.onHomeStoredBatch(homeNew);
   }
 
   private scheduleHomeRefresh(): void {
     if (this.view !== 'home') return;
     this.homeRefreshDirty = true;
-    if (this.homeRefreshTimer !== null || this.geoIngestQueue.length || this.geoIngestTimer !== null) return;
+    if (this.homeRefreshTimer !== null || this.geoIngestQueue.length || this.geoIngestBacklog.size || this.geoIngestTimer !== null) return;
     this.homeRefreshTimer = window.setTimeout(() => {
       this.homeRefreshTimer = null;
       if (this.view === 'home' && this.auth) {
-        if (this.geoIngestQueue.length) {
+        if (this.geoIngestQueue.length || this.geoIngestBacklog.size) {
           this.scheduleHomeRefresh();
           return;
         }
@@ -3429,11 +3540,12 @@ export class App {
     const color = userColorIndex(stored.pubkey);
     const dtime = displayTime(stored.created_at);
     const action = this.isActionContent(bodyText);
+    const own = stored.pubkey === this.auth?.pubkey;
     const display = this.homeMessageName(stored.nickname, stored.pubkey);
     const fullTime = formatFullTime(stored.created_at);
     const ariaBase = `Message from ${display} in #${geohash}`;
     const row = createEl('article', {
-      class: `msg home-msg u${color}${action ? ' action-line' : ''}`,
+      class: `msg home-msg u${color}${own ? ' own' : ''}${action ? ' action-line' : ''}`,
       attrs: { 'aria-label': this.messageAria(ariaBase, stored.created_at) },
       dataset: { messageId: stored.id, author: stored.pubkey, geohash, createdAt: String(stored.created_at), day: dayKey(dtime), scope: 'home', ariaBase },
     });
@@ -3465,10 +3577,13 @@ export class App {
     const markerOnly = isStandaloneMediaMarker(bodyText);
     const filtered = !markerOnly && this.isWordFiltered(bodyText) && !this.revealedIds.has(stored.id);
     if (!markerOnly) {
-      const textEl = createEl('span', { class: 'msg-text' });
-      if (filtered) textEl.append(this.buildFilteredContent(stored.id));
-      else textEl.append(this.renderRichContent(bodyText, display));
-      flow.append(textEl);
+      if (filtered) {
+        const textEl = createEl('span', { class: 'msg-text' });
+        textEl.append(this.buildFilteredContent(stored.id));
+        flow.append(textEl);
+      } else {
+        this.appendMessageText(flow, bodyText, display, stored.id);
+      }
     }
     const time = document.createElement('time');
     time.className = 'msg-time';
@@ -3546,16 +3661,7 @@ export class App {
       if (pending.length > 200) pending.shift();
       return;
     }
-    this.toggleChannelReaction(chat, target, c.emoji, c.pubkey, c.eventId);
-  }
-
-  private toggleChannelReaction(chat: ChannelChat, targetId: string, emoji: string, pubkey: string, eventId: string): void {
-    const info = chat.reactions.get(targetId) ?? this.emptyReactions();
-    const existing = info.byContent.get(emoji)?.get(pubkey);
-    if (existing) this.removeReactionById(info, existing);
-    else this.addReactionToInfo(info, emoji, pubkey, eventId);
-    chat.reactions.set(targetId, info);
-    if (this.view === 'channel' && this.channelChat === chat) this.updateReactionDom(targetId);
+    this.applyGeoControl(c, target);
   }
 
   private insertChatMessage(chat: ChannelChat, msg: ChatMessage): { atEnd: boolean; trimmed: boolean } | null {
@@ -3585,7 +3691,7 @@ export class App {
     if (pending?.length) {
       const rest: typeof pending = [];
       for (const c of pending) {
-        if (msg.id.toLowerCase().startsWith(c.target)) this.toggleChannelReaction(chat, msg.id, c.emoji, c.pubkey, c.eventId);
+        if (msg.id.toLowerCase().startsWith(c.target)) this.applyGeoControl(c, msg.id);
         else rest.push(c);
       }
       chat.pendingReactions = rest;
@@ -3656,10 +3762,13 @@ export class App {
     const markerOnly = isStandaloneMediaMarker(bodyText);
     const filtered = !markerOnly && this.isWordFiltered(bodyText) && !this.revealedIds.has(msg.id);
     if (!markerOnly) {
-      const textEl = createEl('span', { class: 'msg-text' });
-      if (filtered) textEl.append(this.buildFilteredContent(msg.id));
-      else textEl.append(this.renderRichContent(bodyText, display));
-      flow.append(textEl);
+      if (filtered) {
+        const textEl = createEl('span', { class: 'msg-text' });
+        textEl.append(this.buildFilteredContent(msg.id));
+        flow.append(textEl);
+      } else {
+        this.appendMessageText(flow, bodyText, display, msg.id);
+      }
     }
     const time = document.createElement('time');
     time.className = 'msg-time';
@@ -4577,11 +4686,118 @@ export class App {
       this.geoReactions.set(targetId, info);
     }
     if (!this.addReactionToInfo(info, content, event.pubkey, event.id)) return;
+    // When a dual-sent NIP-25 reaction arrives after a compact control for the same reaction,
+    // keep the NIP-25 id primary so a matching kind-5 deletion removes the chip too.
+    const compact = this.compactReactions.get(`${targetId}:${content}:${event.pubkey}`);
+    const map = info.byContent.get(content);
+    if (compact?.active && map && compact.eventId && map.get(event.pubkey) === compact.eventId) {
+      map.set(event.pubkey, event.id);
+      compact.eventId = event.id;
+    }
     if (this.geoReactions.size > 4000) {
       const first = this.geoReactions.keys().next();
       if (!first.done) this.geoReactions.delete(first.value);
     }
     this.updateReactionDom(targetId);
+  }
+
+  private markGeoControlSeen(id: string): void {
+    if (this.seenGeoControlIds.size >= 5000) {
+      let drop = 1000;
+      for (const seenId of this.seenGeoControlIds) {
+        this.seenGeoControlIds.delete(seenId);
+        if (--drop <= 0) break;
+      }
+    }
+    this.seenGeoControlIds.add(id);
+  }
+
+  private applyCompactReaction(targetId: string, emoji: string, pubkey: string, eventId: string): void {
+    if (pubkey === this.auth?.pubkey) return;
+    const key = `${targetId}:${emoji}:${pubkey}`;
+    const prev = this.compactReactions.get(key);
+    const active = !prev?.active;
+    if (this.compactReactions.size >= 4000 && !prev) {
+      const first = this.compactReactions.keys().next();
+      if (!first.done) this.compactReactions.delete(first.value);
+    }
+    if (active) {
+      let info = this.geoReactions.get(targetId);
+      if (!info) {
+        info = this.emptyReactions();
+        this.geoReactions.set(targetId, info);
+      }
+      this.addReactionToInfo(info, emoji, pubkey, eventId);
+      // If a NIP-25 reaction from the same sender/emoji is already present, track its id so a
+      // kind-5 deletion and a compact off-control both clear the same chip without double-toggling.
+      const tracked = info.byContent.get(emoji)?.get(pubkey) ?? eventId;
+      this.compactReactions.set(key, { active: true, eventId: tracked });
+      this.updateReactionDom(targetId);
+      return;
+    }
+    this.compactReactions.set(key, { active: false });
+    const info = this.geoReactions.get(targetId);
+    const existing = info?.byContent.get(emoji)?.get(pubkey);
+    if (info && existing && prev?.eventId === existing) {
+      this.removeReactionById(info, existing);
+      this.updateReactionDom(targetId);
+      if (!info.byContent.size) this.geoReactions.delete(targetId);
+    }
+  }
+
+  private applyGeoControl(control: { target: string; emoji: string; pubkey: string; eventId: string }, fallback?: string): void {
+    if (control.pubkey === this.auth?.pubkey || this.seenGeoControlIds.has(control.eventId)) return;
+    const targetId = fallback ?? this.resolveGeoControlTarget(control.target);
+    if (!targetId) {
+      if (this.pendingGeoControls.length < 300 && !this.pendingGeoControls.some((p) => p.eventId === control.eventId)) {
+        this.pendingGeoControls.push(control);
+      }
+      return;
+    }
+    this.markGeoControlSeen(control.eventId);
+    this.applyCompactReaction(targetId, control.emoji, control.pubkey, control.eventId);
+  }
+
+  private resolveGeoControlTarget(prefix: string): string | null {
+    const p = prefix.toLowerCase();
+    const chat = this.channelChat;
+    if (chat) {
+      for (const id of chat.messages.keys()) if (id.toLowerCase().startsWith(p)) return id;
+    }
+    for (const list of this.geoHistory.values()) {
+      for (let i = list.length - 1; i >= 0; i--) if (list[i]!.id.startsWith(p)) return list[i]!.id;
+    }
+    return null;
+  }
+
+  private resolvePendingGeoControls(messageId: string): void {
+    if (!this.pendingGeoControls.length) return;
+    const lower = messageId.toLowerCase();
+    const rest: typeof this.pendingGeoControls = [];
+    for (const control of this.pendingGeoControls) {
+      if (lower.startsWith(control.target)) this.applyGeoControl(control, messageId);
+      else rest.push(control);
+    }
+    this.pendingGeoControls = rest;
+  }
+
+  private async buildGeoReactionControl(target: { id: string; geohash: string }, content: string): Promise<Event | null> {
+    if (!this.auth) return null;
+    const controlText = `[react:${target.id.slice(0, 8)}:${content}]`;
+    if (!parseReactionControl(controlText)) return null;
+    const nick = this.ownBaseName();
+    try {
+      return await this.signGeohashChatEvent(
+        buildGeohashChatTemplate({
+          content: controlText,
+          geohash: target.geohash,
+          nickname: nick === 'anon' ? '' : nick,
+          createdAt: nowSec(),
+        }),
+      );
+    } catch {
+      return null;
+    }
   }
 
   private addReactionToInfo(reactions: PublicMessage['reactions'], content: string, pubkey: string, eventId: string): boolean {
@@ -4634,8 +4850,8 @@ export class App {
         for (const [msgId, info] of [...this.geoReactions]) {
           const removed = this.removeReactionById(info, rid);
           if (!removed) continue;
-          if (!info.byContent.size) this.geoReactions.delete(msgId);
           this.updateReactionDom(msgId);
+          if (!info.byContent.size) this.geoReactions.delete(msgId);
         }
       }
       return;
@@ -4689,6 +4905,9 @@ export class App {
           'Proof-of-work mining failed for the reaction deletion.',
         );
         void this.pool.publish(relays, del).catch(() => undefined);
+        // Compact-control clients toggle reactions by receiving the same [react:target:emoji] control again.
+        const offControl = await this.buildGeoReactionControl(target, content);
+        if (offControl) void this.pool.publish(relays, offControl).catch(() => undefined);
       } else {
         const hint = relays[0] ?? this.dmEventRelayHint();
         const ev = await this.signPublicEvent(
@@ -4706,10 +4925,12 @@ export class App {
           },
           'Proof-of-work mining failed for the reaction.',
         );
+        const controlEv = await this.buildGeoReactionControl(target, content);
         this.addReactionToInfo(info, content, own, ev.id);
         this.updateReactionDom(target.id);
-        const results = await this.pool.publish(relays, ev);
-        if (!results.some((r) => r.ok)) {
+        const publish = (e: Event) => this.pool!.publish(relays, e).catch(() => []);
+        const [results, controlResults] = await Promise.all([publish(ev), controlEv ? publish(controlEv) : Promise.resolve([])]);
+        if (!results.some((r) => r.ok) && !controlResults.some((r) => r.ok)) {
           this.removeReactionById(info, ev.id);
           this.updateReactionDom(target.id);
           this.showToast('Could not publish reaction.', 'error');
@@ -5112,6 +5333,27 @@ export class App {
 
   // ───────────────────────────── message rows & rich content ─────────────────────────────
 
+  private appendMessageText(flow: HTMLElement, text: string, actorName: string, id: string): void {
+    const chars = Array.from(text);
+    const long = chars.length > MESSAGE_PREVIEW_CHARS;
+    const expanded = this.expandedMessageIds.has(id);
+    const shown = long && !expanded ? `${chars.slice(0, MESSAGE_PREVIEW_CHARS - 3).join('').trimEnd()}...` : text;
+    const textEl = createEl('span', { class: 'msg-text' });
+    textEl.append(this.renderRichContent(shown, actorName));
+    flow.append(textEl);
+    if (!long) return;
+    flow.append(
+      createEl('button', {
+        class: 'btn tiny ghost msg-expand-btn',
+        type: 'button',
+        text: expanded ? 'hide' : 'show',
+        title: expanded ? 'Hide full message' : 'Show full message',
+        attrs: { 'aria-label': expanded ? 'Hide full message' : 'Show full message', 'aria-expanded': expanded ? 'true' : 'false' },
+        dataset: { action: 'toggle-expand', messageId: id },
+      }),
+    );
+  }
+
   private buildPublicRow(msg: PublicMessage, feed: PublicFeed): HTMLElement | null {
     if (this.shouldHideFilteredMessage(msg.content)) return null;
     const own = msg.pubkey === this.auth?.pubkey;
@@ -5155,10 +5397,13 @@ export class App {
     const markerOnly = isStandaloneMediaMarker(msg.content);
     const filtered = !markerOnly && this.isWordFiltered(msg.content) && !this.revealedIds.has(msg.id);
     if (!markerOnly) {
-      const textEl = createEl('span', { class: 'msg-text' });
-      if (filtered) textEl.append(this.buildFilteredContent(msg.id));
-      else textEl.append(this.renderRichContent(msg.content, this.displayName(msg.pubkey, true, msg.nickname)));
-      flow.append(textEl);
+      if (filtered) {
+        const textEl = createEl('span', { class: 'msg-text' });
+        textEl.append(this.buildFilteredContent(msg.id));
+        flow.append(textEl);
+      } else {
+        this.appendMessageText(flow, msg.content, this.displayName(msg.pubkey, true, msg.nickname), msg.id);
+      }
     }
     const time = document.createElement('time');
     time.className = 'msg-time';
@@ -5223,10 +5468,13 @@ export class App {
     const markerOnly = isStandaloneMediaMarker(bodyText);
     const filtered = !markerOnly && this.isWordFiltered(bodyText) && !this.revealedIds.has(msg.id);
     if (!markerOnly) {
-      const textEl = createEl('span', { class: 'msg-text' });
-      if (filtered) textEl.append(this.buildFilteredContent(msg.id));
-      else textEl.append(this.renderRichContent(bodyText, this.displayName(msg.sender)));
-      flow.append(textEl);
+      if (filtered) {
+        const textEl = createEl('span', { class: 'msg-text' });
+        textEl.append(this.buildFilteredContent(msg.id));
+        flow.append(textEl);
+      } else {
+        this.appendMessageText(flow, bodyText, this.displayName(msg.sender), msg.id);
+      }
     }
     const time = document.createElement('time');
     time.className = 'msg-time';
@@ -5680,6 +5928,10 @@ export class App {
     }
   }
 
+  private loadDmModule(): Promise<typeof import('./nostr/dm')> {
+    return (this.dmModulePromise ??= import('./nostr/dm'));
+  }
+
   private async processDmWrap(raw: unknown, session: number, historical = false): Promise<void> {
     if (!this.auth || session !== this.session) return;
     const signer = this.auth.signer;
@@ -5704,18 +5956,20 @@ export class App {
       const pTags = tagValues(wrap.tags, 'p');
       if (!pTags.length || pTags.some((p) => p !== me)) return;
       if (session !== this.session) return;
+      const dm = await this.loadDmModule();
+      if (session !== this.session || !this.auth) return;
 
       if (wrap.content.startsWith('v2:')) {
         let rumor: Rumor;
         try {
-          const out = await unwrapLegacyWrap(wrap, signer, me);
+          const out = await dm.unwrapLegacyWrap(wrap, signer, me);
           rumor = out.rumor;
         } catch {
           return;
         }
         if (session !== this.session) return;
         if (rumor.kind !== KINDS.dm) return;
-        const part = participantForRumor(rumor, me);
+        const part = dm.participantForRumor(rumor, me);
         if (!part || this.blocked.has(part.peer)) return;
         if (!isPlausibleRumorTime(rumor.created_at)) return;
         let content = rumor.content;
@@ -5744,7 +5998,7 @@ export class App {
 
       let rumor: Rumor;
       try {
-        const out = await unwrapStandardWrap(wrap, signer, me);
+        const out = await dm.unwrapStandardWrap(wrap, signer, me);
         rumor = out.rumor;
       } catch {
         return;
@@ -5752,7 +6006,7 @@ export class App {
       if (session !== this.session || !this.auth) return;
       if (rumor.kind !== KINDS.dm && rumor.kind !== KINDS.reaction && rumor.kind !== KINDS.delete) return;
       if (!isPlausibleRumorTime(rumor.created_at)) return;
-      const part = participantForRumor(rumor, me);
+      const part = dm.participantForRumor(rumor, me);
       if (!part || this.blocked.has(part.peer)) return;
 
       if (rumor.kind === KINDS.dm) {
@@ -6543,9 +6797,10 @@ export class App {
     this.reactionPending.add(`dm:${msg.id}:${content}`);
     this.updateReactionDom(msg.id);
     try {
+      const dm = await this.loadDmModule();
       const ownId = this.ownReactionId(msg.reactions, content);
       if (ownId) {
-        const rumor = buildRumor(this.auth.pubkey, KINDS.delete, [['e', ownId], ['p', msg.peer], ['client', 'heaven']], '', nowSec());
+        const rumor = dm.buildRumor(this.auth.pubkey, KINDS.delete, [['e', ownId], ['p', msg.peer], ['client', 'heaven']], '', nowSec());
         const res = await this.deliverRumorNow(rumor, msg.peer);
         if (!res.ok) {
           this.showToast(`Could not remove reaction: ${res.detail}`, 'error');
@@ -6554,7 +6809,7 @@ export class App {
         this.removeReactionById(msg.reactions, ownId);
         this.rememberRumor(rumor.id);
       } else {
-        const rumor = buildRumor(this.auth.pubkey, KINDS.reaction, [['e', msg.id], ['p', msg.peer], ['k', String(KINDS.dm)], ['client', 'heaven']], valid, nowSec());
+        const rumor = dm.buildRumor(this.auth.pubkey, KINDS.reaction, [['e', msg.id], ['p', msg.peer], ['k', String(KINDS.dm)], ['client', 'heaven']], valid, nowSec());
         const res = await this.deliverRumorNow(rumor, msg.peer);
         if (!res.ok) {
           this.showToast(`Could not send reaction: ${res.detail}`, 'error');
@@ -6579,7 +6834,8 @@ export class App {
     let peerWrap: Event;
     let selfWrap: Event;
     try {
-      const wraps = await buildWrapsForRumor(rumor, this.auth.signer, this.auth.pubkey, peer, powBits);
+      const dm = await this.loadDmModule();
+      const wraps = await dm.buildWrapsForRumor(rumor, this.auth.signer, this.auth.pubkey, peer, powBits);
       peerWrap = wraps.peerWrap;
       selfWrap = wraps.selfWrap;
     } catch (err) {
@@ -6621,13 +6877,14 @@ export class App {
     // Standard NIP-17 plaintext outbound for every peer (current Bitchat explicitly accepts
     // plaintext NIP-17 rumors and switches to standard replies). Never send embedded or legacy
     // envelopes outbound: standard/other clients would display raw `bitchat1:` bytes.
+    const dm = await this.loadDmModule();
     let createdAt = nowSec();
-    let rumor = buildRumor(auth.pubkey, KINDS.dm, tags, content, createdAt);
+    let rumor = dm.buildRumor(auth.pubkey, KINDS.dm, tags, content, createdAt);
     // Two identical messages in the same second would otherwise share a rumor id and be
     // deduplicated silently by recipients; nudge created_at until the id is unique in this chat.
     for (let bump = 1; conv.messages.has(rumor.id) && bump <= 5; bump++) {
       createdAt = nowSec() + bump;
-      rumor = buildRumor(auth.pubkey, KINDS.dm, tags, content, createdAt);
+      rumor = dm.buildRumor(auth.pubkey, KINDS.dm, tags, content, createdAt);
     }
     const msg: DmMessage = {
       id: rumor.id,
@@ -6715,9 +6972,10 @@ export class App {
     }
     msg.statusDetail = powBits > 0 ? `encrypting, mining ${powBits} bits` : 'encrypting';
     this.updateDmStatusDom(msg);
-    let wraps: Awaited<ReturnType<typeof buildWrapsForRumor>>;
+    let wraps: BuiltWraps;
     try {
-      wraps = await buildWrapsForRumor(rumor, this.auth.signer, this.auth.pubkey, peer, powBits);
+      const dm = await this.loadDmModule();
+      wraps = await dm.buildWrapsForRumor(rumor, this.auth.signer, this.auth.pubkey, peer, powBits);
     } catch (err) {
       if (!alive()) return;
       if (err instanceof MiningCancelledError) fail('mining cancelled');
@@ -6727,7 +6985,8 @@ export class App {
     if (!alive()) return;
     let legacyWrap: Event | null = null;
     try {
-      legacyWrap = await buildBitchatLegacyPeerWrap(rumor, this.auth.signer, this.auth.pubkey, peer);
+      const dm = await this.loadDmModule();
+      legacyWrap = await dm.buildBitchatLegacyPeerWrap(rumor, this.auth.signer, this.auth.pubkey, peer);
     } catch {
       legacyWrap = null;
     }
@@ -8188,7 +8447,7 @@ export class App {
     const current = createEl('div', { class: 'identity-card' });
     current.append(
       createEl('div', { class: 'id-line' }, createEl('span', { class: 'id-key', text: 'user' }), createEl('span', { class: 'id-val id-name', text: `@${name}` })),
-      createEl('div', { class: 'id-line' }, createEl('span', { class: 'id-key', text: 'signer' }), createEl('span', { class: 'id-val', text: this.signerLabel() + (canExportSecret(auth.signer) ? ' · saved locally' : ' · session only') })),
+      createEl('div', { class: 'id-line' }, createEl('span', { class: 'id-key', text: 'signer' }), createEl('span', { class: 'id-val', text: this.signerLabel() + (canExportSecret(auth.signer) && this.identityStoredSecure ? ' · saved locally' : ' · session only') })),
       createEl('div', { class: 'id-line' }, createEl('span', { class: 'id-key', text: 'npub' }), createEl('span', { class: 'id-val mono id-npub', text: auth.npub })),
     );
     current.append(button('copy npub', { class: 'btn tiny ghost', onClick: () => void this.copyToClipboard(auth.npub, 'npub copied.') }));
@@ -9568,6 +9827,15 @@ export class App {
         this.rerenderAfterReveal(id);
         return;
       }
+      if (action === 'toggle-expand') {
+        ev.preventDefault();
+        const id = actionEl.dataset.messageId;
+        if (!id) return;
+        if (this.expandedMessageIds.has(id)) this.expandedMessageIds.delete(id);
+        else this.expandedMessageIds.add(id);
+        this.rerenderAfterReveal(id);
+        return;
+      }
       if (action === 'reply-jump') {
         ev.preventDefault();
         const targetId = actionEl.dataset.target;
@@ -9933,6 +10201,10 @@ export class App {
       this.notesFeeds.set('all', this.newFeed('notes'));
       this.closeHomeReactionSubs();
       this.geoReactions.clear();
+      this.compactReactions.clear();
+      this.seenGeoControlIds.clear();
+      this.pendingGeoControls = [];
+      this.expandedMessageIds.clear();
       this.channelChat = null;
       this.geoHistory.clear();
       if (this.geoHistoryTimer !== null) { clearTimeout(this.geoHistoryTimer); this.geoHistoryTimer = null; }
@@ -9941,6 +10213,7 @@ export class App {
       if (this.geoIngestTimer !== null) { clearTimeout(this.geoIngestTimer); this.geoIngestTimer = null; }
       this.geoGlobalSeen.clear();
       this.geoIngestQueue = [];
+      this.geoIngestBacklog.clear();
       this.geoIngestPending.clear();
       this.geoScanInFlight = false;
       this.homeRefreshDirty = false;
@@ -9954,8 +10227,16 @@ export class App {
       this.composerText = '';
       this.commandBuffer = '';
       this.replyTo = null;
+      this.identityPersistVersion++;
+      this.identityStoredSecure = false;
       this.resetIdentityUi(false);
       document.title = 'heaven';
+      try {
+        const secure = await import('./secureStore');
+        await secure.clearVault();
+      } catch {
+        // ignore
+      }
     } finally {
       // Replace the history entry with a clean document; boot generates a fresh random identity.
       window.location.replace(window.location.pathname);

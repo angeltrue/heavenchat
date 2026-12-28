@@ -51,9 +51,7 @@ describe('Geohash chat protocol', () => {
     // Case-insensitive geohash and a different geohash gives a different unlinkable identity.
     expect(deriveGeohashIdentity(SEED, 'U4PRUY').pubkey).toBe(derived.pubkey);
     expect(deriveGeohashIdentity(SEED, 'dr5reg').pubkey).not.toBe(derived.pubkey);
-    // LocalSigner helper uses the same derivation.
-    const account = new LocalSigner(SEED, 'local');
-    expect(account.deriveGeohashSigner(g).pubkeyHex).toBe(derived.pubkey);
+    expect(new LocalSigner(derived.secretKey, 'local').pubkeyHex).toBe(derived.pubkey);
   });
 
   it('normalizes nicknames and formats display names with the last 4 hex characters', () => {
@@ -92,8 +90,6 @@ describe('Geohash chat protocol', () => {
     expect(a.pubkey).toBe(b.pubkey);
     expect(a.pubkey).not.toBe(deriveGeohashIdentity(SEED, 'u4pruy').pubkey);
     expect(a.pubkey).not.toBe(new LocalSigner(SEED, 'local').pubkeyHex);
-    const account = new LocalSigner(SEED, 'local');
-    expect(account.deriveGeohashSigner(GEO_CHAT_IDENTITY_LABEL).pubkeyHex).toBe(a.pubkey);
   });
 
   it('prunes stored geohash chat history to 3 days, validates shape and caps per-channel size', () => {

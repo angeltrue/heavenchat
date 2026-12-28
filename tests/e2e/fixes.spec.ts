@@ -179,7 +179,10 @@ test('Home: logs every geohash message without joining, persists across reload, 
   await expect(page.locator('.app-shell')).toBeVisible({ timeout: 10_000 });
   // The randomly generated key (and handle) is remembered across reloads.
   await expect(page.locator('.mini-name')).toHaveText(firstHandle, { timeout: 10_000 });
-  expect(await page.evaluate(() => localStorage.getItem('heaven:identity:v1'))).toBe(firstIdentity);
+  const reloadedIdentity = await page.evaluate(() => localStorage.getItem('heaven:identity:v1'));
+  expect(reloadedIdentity).toBeTruthy();
+  expect(JSON.parse(reloadedIdentity!)).toMatchObject({ v: 2 });
+  expect(reloadedIdentity).not.toContain('nsec');
   await expect(page.locator('.home-msg', { hasText: 'fresh stored only' })).toBeVisible({ timeout: 10_000 });
   await expect(page.locator('.home-msg', { hasText: 'ancient message' })).toHaveCount(0);
 
@@ -325,6 +328,36 @@ test('Chat: composer click never enters INSERT, single-symbol indicator, own men
   await expect(jsonPanel.getByRole('button', { name: /copy json/i })).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(jsonPanel).toHaveCount(0);
+
+  // Long message text is truncated with show/hide controls.
+  const longText = `long-message ${'terminal words '.repeat(40)}ENDMARK`;
+  await pushEvent(page, makeEvent(seed.identities.alice, 20000, [['g', 'u4pruy'], ['n', 'alice']], longText, Math.floor(Date.now() / 1000) + 2));
+  const longRow = page.locator('.chat-msg', { hasText: 'long-message' }).first();
+  await expect(longRow).toBeVisible({ timeout: 10_000 });
+  await expect(longRow.locator('.msg-text')).toContainText('...');
+  await expect(longRow.locator('.msg-text')).not.toContainText('ENDMARK');
+  const expandBtn = longRow.locator('.msg-expand-btn');
+  await expect(expandBtn).toHaveText('show');
+  await expandBtn.click();
+  await expect(longRow.locator('.msg-text')).toContainText('ENDMARK');
+  await expect(longRow.locator('.msg-expand-btn')).toHaveText('hide');
+  await expect(longRow.locator('.msg-expand-btn')).toHaveAttribute('aria-expanded', 'true');
+  await longRow.locator('.msg-expand-btn').click();
+  await expect(longRow.locator('.msg-text')).not.toContainText('ENDMARK');
+  await expect(longRow.locator('.msg-expand-btn')).toHaveText('show');
+
+  // Home uses the same collapsed long-message preview with show/hide controls.
+  await page.locator('.logo-btn').click();
+  await expect(page.locator('.top-title')).toHaveText('Home');
+  const homeLong = page.locator('.home-msg', { hasText: 'long-message' }).first();
+  await expect(homeLong).toBeVisible({ timeout: 10_000 });
+  await expect(homeLong.locator('.msg-text')).toContainText('...');
+  await expect(homeLong.locator('.msg-text')).not.toContainText('ENDMARK');
+  await homeLong.locator('.msg-expand-btn').click();
+  await expect(homeLong.locator('.msg-text')).toContainText('ENDMARK');
+  await expect(homeLong.locator('.msg-expand-btn')).toHaveText('hide');
+  await homeLong.locator('.msg-expand-btn').click();
+  await expect(homeLong.locator('.msg-expand-btn')).toHaveText('show');
 });
 
 test('Chat mentions with spaces/symbols, replies, NIP-25 reactions, generic * action * and reworded emotes', async ({ page }, testInfo) => {
@@ -385,11 +418,37 @@ test('Chat mentions with spaces/symbols, replies, NIP-25 reactions, generic * ac
   expect(validatedDifficulty(reactionEv)).toBeGreaterThanOrEqual(12);
   const ownChatPubkey = (await publishedEvents(page)).find((e: any) => e.kind === 20000 && e.content === replyContent)?.pubkey;
   expect(reactionEv.pubkey).toBe(ownChatPubkey);
+  // Compact `[react:<id8>:<emoji>]` geohash control is also published for clients using that format.
+  const compactFire = `[react:${bobRowId!.slice(0, 8)}:🔥]`;
+  await expect.poll(async () => (await publishedEvents(page)).some((e: any) => e.kind === 20000 && e.content === compactFire), { timeout: 10_000 }).toBe(true);
+  const compactEv = (await publishedEvents(page)).find((e: any) => e.kind === 20000 && e.content === compactFire);
+  expect(compactEv.tags).toEqual(expect.arrayContaining([['g', 'u4pruy'], ['client', 'heaven']]));
+  expect(validatedDifficulty(compactEv)).toBeGreaterThanOrEqual(12);
+  await expect(page.locator('.chat-msg', { hasText: '[react:' })).toHaveCount(0);
   await pushEvent(page, makeEvent(seed.identities.carol, 7, [['e', bobRowId, '', seed.identities.bob.pk], ['p', seed.identities.bob.pk], ['k', '20000'], ['g', 'u4pruy']], '🎉', now + 5));
   await expect(bobRow.locator('.reaction-chip', { hasText: '🎉' })).toBeVisible({ timeout: 10_000 });
   // A NIP-25 reaction without a g tag (e.g. from a standard client) is still matched by target event id.
   await pushEvent(page, makeEvent(seed.identities.carol, 7, [['e', bobRowId], ['p', seed.identities.bob.pk], ['k', '20000']], '👏', now + 6));
   await expect(bobRow.locator('.reaction-chip', { hasText: '👏' })).toBeVisible({ timeout: 10_000 });
+  // Incoming compact controls toggle a sender's emoji reaction and never render as chat rows.
+  const compactLaugh = `[react:${bobRowId!.slice(0, 8)}:😂]`;
+  await pushEvent(page, makeEvent(seed.identities.alice, 20000, [['g', 'u4pruy'], ['n', 'alice']], compactLaugh, now + 7));
+  await expect(bobRow.locator('.reaction-chip', { hasText: '😂' })).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator('.chat-msg', { hasText: '[react:' })).toHaveCount(0);
+  await pushEvent(page, makeEvent(seed.identities.alice, 20000, [['g', 'u4pruy'], ['n', 'alice']], compactLaugh, now + 8));
+  await expect(bobRow.locator('.reaction-chip', { hasText: '😂' })).toHaveCount(0);
+  const compactWow = `[react:${bobRowId!.slice(0, 8)}:😮]`;
+  await pushEvent(page, makeEvent(seed.identities.alice, 20000, [['g', 'u4pruy'], ['n', 'alice']], compactWow, now + 9));
+  await expect(bobRow.locator('.reaction-chip', { hasText: '😮' })).toBeVisible({ timeout: 10_000 });
+  // Dual-sent compact + NIP-25 reaction from another heaven client dedupes to one chip and
+  // still clears when its kind-5 deletion arrives (even if the compact control arrived first).
+  const dualAdd = makeEvent(seed.identities.bob, 7, [['e', bobRowId], ['p', seed.identities.alice.pk], ['k', '20000'], ['g', 'u4pruy']], '🚀', now + 10);
+  await pushEvent(page, makeEvent(seed.identities.bob, 20000, [['g', 'u4pruy'], ['n', 'bob']], `[react:${bobRowId!.slice(0, 8)}:🚀]`, now + 10));
+  await expect(bobRow.locator('.reaction-chip', { hasText: '🚀' })).toBeVisible({ timeout: 10_000 });
+  await pushEvent(page, dualAdd);
+  await expect(bobRow.locator('.reaction-chip', { hasText: '🚀' })).toHaveCount(1);
+  await pushEvent(page, makeEvent(seed.identities.bob, 5, [['e', dualAdd.id], ['k', '7'], ['g', 'u4pruy']], '', now + 11));
+  await expect(bobRow.locator('.reaction-chip', { hasText: '🚀' })).toHaveCount(0);
   await bobRow.locator('.reaction-chip', { hasText: '🔥' }).click();
   await expect(bobRow.locator('.reaction-chip', { hasText: '🔥' })).toHaveCount(0);
   await expect.poll(async () => (await publishedEvents(page)).some((e: any) => e.kind === 5 && e.tags.some((t: string[]) => t[0] === 'e' && t[1] === reactionEv.id) && e.tags.some((t: string[]) => t[0] === 'g' && t[1] === 'u4pruy')), { timeout: 5000 }).toBe(true);
@@ -419,11 +478,14 @@ test('Chat mentions with spaces/symbols, replies, NIP-25 reactions, generic * ac
   await expect(homeReply.locator('.quoted-reply')).toContainText('hello from the geohash room');
   await expect(homeReply.locator('.msg-text')).toHaveText('replying in channel');
   await expect(homeReply.locator('.msg-text')).not.toContainText('> @');
-  // Home shows the same geohash chat reaction chips.
+  // Home shows the same geohash chat reaction chips and highlights own messages.
   const homeBob = page.locator('.home-msg', { hasText: 'hello from the geohash room' });
   await expect(homeBob.locator('.reaction-chip', { hasText: '🎉' })).toBeVisible();
   await expect(homeBob.locator('.reaction-chip', { hasText: '👏' })).toBeVisible();
+  await expect(homeBob.locator('.reaction-chip', { hasText: '😮' })).toBeVisible();
   await expect(homeBob.locator('.reaction-chip', { hasText: '🔥' })).toHaveCount(0);
+  await expect(homeReply).toHaveClass(/\bown\b/);
+  expect(await homeReply.evaluate((el) => getComputedStyle(el).backgroundColor)).not.toBe('rgba(0, 0, 0, 0)');
 });
 
 test('DM reply quotes the rumor and JSON viewer shows the decrypted message event', async ({ page }, testInfo) => {
@@ -947,6 +1009,36 @@ test('Home updates in real time and keeps every message across many geohashes', 
   await expect(newest.locator('.origin-badge')).toHaveText('#9q8yy');
   await expect(page.locator('.top-sub')).toHaveText('75 messages');
   await expect.poll(async () => (await page.evaluate(() => localStorage.getItem('heaven:geochat:v1') || '')).includes('final live room message')).toBe(true);
+});
+
+test('Home ingestion keeps live messages during a burst beyond the queue cap', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'desktop flow');
+  const seed = buildSeed();
+  await installFakeRelay(page, seed.events);
+  await bootFresh(page);
+  await expect(page.locator('.home-msg')).toHaveCount(4, { timeout: 10_000 });
+  const now = Math.floor(Date.now() / 1000);
+  const live = makeEvent(seed.identities.carol, 20000, [['g', 'u4pruy'], ['n', 'carol']], 'live after burst overflow', now + 30);
+  const filled = await page.evaluate((liveEv) => {
+    const burst: any[] = [];
+    for (let i = 0; i < 2005; i++) {
+      burst.push({
+        id: i.toString(16).padStart(64, '0'),
+        pubkey: 'c'.repeat(64),
+        sig: '0'.repeat(128),
+        kind: 20000,
+        created_at: Math.floor(Date.now() / 1000) + 2,
+        tags: [['g', 'u4pruy'], ['n', 'burst']],
+        content: `malformed burst ${i}`,
+      });
+    }
+    burst.push(liveEv);
+    return (window as any).__heavenTest.pushCollectorBurst(burst);
+  }, live);
+  expect(filled).toBe(true);
+  await expect(page.locator('.home-msg', { hasText: 'live after burst overflow' })).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator('.home-msg')).toHaveCount(5);
+  await expect.poll(async () => (await page.evaluate(() => localStorage.getItem('heaven:geochat:v1') || '')).includes('live after burst overflow')).toBe(true);
 });
 
 test('Geohash references are clickable, old message stamps include dates, and new-message bars are toned down', async ({ page }, testInfo) => {

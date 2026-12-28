@@ -1862,6 +1862,13 @@ svg,
   font-style: italic;
 }
 
+.msg-expand-btn {
+  margin-left: 0.5ch;
+  padding: 0 0.2ch;
+  font-size: 11px;
+  vertical-align: baseline;
+}
+
 .msg-filtered::before {
   content: "[hidden by filter] " / "";
 }
@@ -3856,6 +3863,10 @@ body:has(.overlay-backdrop) #toast-root {
   padding-right: 1.5ch;
 }
 
+.home-msg.own {
+  padding-right: 1.5ch;
+}
+
 .home-msg .msg-text {
   color: var(--amber-text);
 }
@@ -4296,7 +4307,8 @@ body:has(.help-panel)::after {
   }
 
   /* Home rows have no ... trigger, so keep their compact padding and let long messages use the width. */
-  .home-msg {
+  .home-msg,
+  .home-msg.own {
     padding-right: 1.5ch;
   }
 
