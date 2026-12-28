@@ -294,8 +294,9 @@ test('Chat: composer click never enters INSERT, single-symbol indicator, own men
   const ownProfile = page.locator('.profile-panel');
   await expect(ownProfile).toBeVisible();
   await expect(ownProfile.locator('.profile-name')).toContainText(`#${authorHex.slice(-4)}`);
-  await expect(ownProfile).toContainText(authorNpub);
-  await expect(ownProfile).toContainText(authorHex);
+  await expect(ownProfile.locator('.profile-handle')).toContainText(`${authorNpub.slice(0, 10)}...${authorNpub.slice(-6)}`);
+  await expect(ownProfile.locator('.profile-key', { hasText: /^(npub|hex)$/ })).toHaveCount(0);
+  await expect(ownProfile.getByRole('button', { name: /^copy npub$/i })).toBeVisible();
   await page.locator('.overlay-close').click();
   await expect(ownProfile).toHaveCount(0);
   await expect(ownRow.locator('.msg-text')).not.toContainText('(you)');
@@ -2132,4 +2133,25 @@ test('Blocking an unloaded profile force-refreshes its username into the blocked
   await expect.poll(async () => page.evaluate(() => JSON.parse(localStorage.getItem('heaven:blocked:v1') || '[]'))).toEqual(
     expect.arrayContaining([expect.objectContaining({ pubkey: seed.identities.carol.pk, name: 'Carol' })]),
   );
+});
+
+test('Viewing a profile from Home loads the username when its relay responds after faster empty relays', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'desktop flow');
+  const seed = buildSeed();
+  const now = Math.floor(Date.now() / 1000);
+  const aliceProfile = profileEvent(seed.identities.alice, { name: 'alice', display_name: 'Alice', about: 'slow relay profile' }, now - 100);
+  const events = seed.events.filter((ev: any) => !(ev.kind === 0 && ev.pubkey === seed.identities.alice.pk));
+  await installFakeRelay(page, events, {
+    relayOnlyEvents: { 'wss://relay.damus.io': [aliceProfile] },
+    relayDelays: { 'wss://relay.damus.io': 650 },
+  });
+  await bootFresh(page);
+  await switchIdentity(page, seed.identities.me.nsec, 'Tester');
+  const aliceNick = page.locator('.home-msg .nick', { hasText: new RegExp(`^alice#${suffix(seed.identities.alice.pk)}$`) }).first();
+  await expect(aliceNick).toBeVisible({ timeout: 10_000 });
+  await aliceNick.click();
+  const panel = page.locator('.profile-panel');
+  await expect(panel).toBeVisible();
+  await expect(panel.locator('.profile-name')).toHaveText(new RegExp(`^Alice#${suffix(seed.identities.alice.pk)}$`), { timeout: 10_000 });
+  await expect(panel).toContainText('slow relay profile');
 });

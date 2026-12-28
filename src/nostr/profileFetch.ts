@@ -73,44 +73,52 @@ export interface ProfileFetchOptions {
   timeoutMs?: number;
 }
 
-/** One-shot query that finishes shortly after the first relay EOSE so dead relays cannot stall profiles. */
-function queryWithGrace(
+/**
+ * Subscribe once and keep collecting until `done()` is true, every relay has sent EOSE,
+ * or the timeout expires. Finishing on found profiles avoids waiting for dead relays,
+ * while a fast empty relay can no longer cut off a slower relay that actually has data.
+ */
+function queryUntil(
   pool: RelayPool,
   relayUrls: string[],
   filter: Record<string, unknown>,
   timeoutMs: number,
-): Promise<{ event: unknown; relay: string }[]> {
+  onEvent: (raw: unknown, relay: string) => void,
+  done: () => boolean,
+): Promise<void> {
   const urls = uniqueRelays(relayUrls);
-  if (!urls.length) return Promise.resolve([]);
+  if (!urls.length || done()) return Promise.resolve();
   return new Promise((resolve) => {
-    const events: { event: unknown; relay: string }[] = [];
-    let done = false;
+    let finished = false;
+    let eose = 0;
     let sub: PoolSub | null = null;
-    let graceTimer: number | null = null;
     const finish = () => {
-      if (done) return;
-      done = true;
+      if (finished) return;
+      finished = true;
       window.clearTimeout(timer);
-      if (graceTimer !== null) window.clearTimeout(graceTimer);
       sub?.close();
-      resolve(events);
+      resolve();
     };
     const timer = window.setTimeout(finish, timeoutMs);
     sub = pool.subscribe(urls, [filter], {
       onevent: (raw, relay) => {
-        if (!done) events.push({ event: raw, relay });
+        if (finished) return;
+        onEvent(raw, relay);
+        if (done()) finish();
       },
       oneose: () => {
-        if (graceTimer === null && !done) graceTimer = window.setTimeout(finish, 150);
+        eose++;
+        if (eose >= urls.length || done()) finish();
       },
     });
   });
 }
 
 /**
- * Query kind-0 profiles in stages: primary relays, then other already-connected
- * relays (the Home geo collector holds the near relay directory open), then each
- * missing author's NIP-65 relay list. Returns the verified newest profile found per pubkey.
+ * Query kind-0 profiles in stages: primary relays (built-ins, channel, inbox and
+ * already-connected relays), then each missing author's NIP-65 relay list and
+ * declared write/read relays. Finishes early only when every requested author was
+ * resolved (or all relays EOSE / timeout), never just because a fast relay was empty.
  */
 export async function fetchProfilesForPubkeys(
   pool: RelayPool,
@@ -122,31 +130,37 @@ export async function fetchProfilesForPubkeys(
   if (!wanted.length) return found;
   // Built-ins + channel/inbox relays + already-connected geo/DM relays in one pass.
   const primary = uniqueRelays([...opts.primaryRelays, ...pool.connectedUrls()]);
-  const timeout = opts.timeoutMs ?? 3500;
+  const timeout = opts.timeoutMs ?? 3000;
 
   const queryMetadata = async (relays: string[], authors: string[], ms: number): Promise<void> => {
     if (!relays.length || !authors.length) return;
     const wantedSet = new Set(authors);
-    let raw: { event: unknown }[] = [];
-    try {
-      raw = await queryWithGrace(pool, relays, { kinds: [KINDS.metadata], authors }, ms);
-    } catch {
-      return;
-    }
     const grouped = new Map<string, { event: unknown }[]>();
-    for (const item of raw) {
-      const ev = item.event as { kind?: unknown; pubkey?: unknown } | null;
-      if (!ev || ev.kind !== KINDS.metadata || typeof ev.pubkey !== 'string' || !wantedSet.has(ev.pubkey)) continue;
-      const list = grouped.get(ev.pubkey) ?? [];
-      list.push(item);
-      grouped.set(ev.pubkey, list);
-    }
-    for (const pk of authors) {
-      const items = grouped.get(pk);
-      if (!items) continue;
-      const profile = profileFromRawEvents(items, pk);
-      if (profile) found.set(pk, profile);
-    }
+    const seenIds = new Set<string>();
+    await queryUntil(
+      pool,
+      relays,
+      { kinds: [KINDS.metadata], authors },
+      ms,
+      (raw) => {
+        const ev = raw as Record<string, unknown> | null;
+        if (!ev || typeof ev !== 'object' || ev.kind !== KINDS.metadata || typeof ev.pubkey !== 'string' || !wantedSet.has(ev.pubkey)) return;
+        const id = typeof ev.id === 'string' ? ev.id : '';
+        if (id) {
+          if (seenIds.has(id)) return;
+          seenIds.add(id);
+        }
+        const pk = ev.pubkey;
+        const existing = found.get(pk);
+        if (existing && existing.created_at >= (Number(ev.created_at) || 0)) return;
+        const items = grouped.get(pk) ?? [];
+        items.push({ event: raw });
+        grouped.set(pk, items);
+        const profile = profileFromRawEvents(items, pk);
+        if (profile) found.set(pk, profile);
+      },
+      () => authors.every((pk) => found.has(pk)),
+    );
   };
 
   await queryMetadata(primary, wanted, timeout);
@@ -154,21 +168,28 @@ export async function fetchProfilesForPubkeys(
   if (!missing.length) return found;
 
   // Fallback: fetch each missing author's NIP-65 relay list, then query their declared write relays.
-  let rawLists: { event: unknown }[] = [];
-  try {
-    rawLists = await queryWithGrace(pool, primary, { kinds: [KINDS.relayList], authors: missing }, 2200);
-  } catch {
-    rawLists = [];
-  }
   const listGroups = new Map<string, { event: unknown }[]>();
   const missingSet = new Set(missing);
-  for (const item of rawLists) {
-    const ev = item.event as { kind?: unknown; pubkey?: unknown } | null;
-    if (!ev || ev.kind !== KINDS.relayList || typeof ev.pubkey !== 'string' || !missingSet.has(ev.pubkey)) continue;
-    const list = listGroups.get(ev.pubkey) ?? [];
-    list.push(item);
-    listGroups.set(ev.pubkey, list);
-  }
+  const seenListIds = new Set<string>();
+  await queryUntil(
+    pool,
+    primary,
+    { kinds: [KINDS.relayList], authors: missing },
+    2000,
+    (raw) => {
+      const ev = raw as Record<string, unknown> | null;
+      if (!ev || typeof ev !== 'object' || ev.kind !== KINDS.relayList || typeof ev.pubkey !== 'string' || !missingSet.has(ev.pubkey)) return;
+      const id = typeof ev.id === 'string' ? ev.id : '';
+      if (id) {
+        if (seenListIds.has(id)) return;
+        seenListIds.add(id);
+      }
+      const items = listGroups.get(ev.pubkey) ?? [];
+      items.push({ event: raw });
+      listGroups.set(ev.pubkey, items);
+    },
+    () => missing.every((pk) => listGroups.has(pk)),
+  );
   const byRelay = new Map<string, string[]>();
   const declared = new Map<string, string[]>();
   for (const pk of missing) {
@@ -186,9 +207,9 @@ export async function fetchProfilesForPubkeys(
   if (byRelay.size) {
     const union = [...byRelay.keys()].slice(0, 64);
     const authors = [...new Set(union.flatMap((r) => byRelay.get(r) ?? []))].filter((pk) => !found.has(pk));
-    if (authors.length) await queryMetadata(union, authors, 3000);
+    if (authors.length) await queryMetadata(union, authors, 2600);
     const stillMissing = missing.filter((pk) => !found.has(pk) && declared.has(pk));
-    await Promise.all(stillMissing.slice(0, 8).map((pk) => queryMetadata(declared.get(pk)!, [pk], 2200)));
+    await Promise.all(stillMissing.slice(0, 8).map((pk) => queryMetadata(declared.get(pk)!, [pk], 2000)));
   }
   return found;
 }

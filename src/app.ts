@@ -8181,8 +8181,10 @@ export class App {
         if (!hidden) r.querySelector('.profile-val')?.append(createEl('span', { class: 'unverified-tag', text: 'unverified' }));
         details.append(r);
       }
-      details.append(row('npub', this.npubFor(pubkey), { copy: this.npubFor(pubkey), mono: true }));
-      details.append(row('hex', pubkey, { copy: pubkey, mono: true }));
+      if (!own) {
+        details.append(row('npub', this.npubFor(pubkey), { copy: this.npubFor(pubkey), mono: true }));
+        details.append(row('hex', pubkey, { copy: pubkey, mono: true }));
+      }
       if (profile.website) {
         const hidden = this.isWordFiltered(profile.website);
         const r = createEl('div', { class: 'profile-row' });

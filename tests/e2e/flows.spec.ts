@@ -127,6 +127,8 @@ test('Notes browser: profile viewer, consolidated username, block/unblock, word 
   const panel = page.locator('.profile-panel');
   await expect(panel).toBeVisible();
   await expect(panel.locator('.profile-name')).toHaveText(new RegExp(`^Alice#${suffix(seed.identities.alice.pk)}$`));
+  await expect(panel.locator('.profile-key', { hasText: /^npub$/ })).toHaveCount(1);
+  await expect(panel.locator('.profile-key', { hasText: /^hex$/ })).toHaveCount(1);
   await expect(panel).toContainText('Geohash wanderer & tea drinker.');
   await expect(panel).toContainText('alice@example.com');
   await expect(panel).toContainText(/unverified/i);
@@ -159,7 +161,11 @@ test('Notes browser: profile viewer, consolidated username, block/unblock, word 
 
   // Own profile editor consolidates username and publishes both name + display_name while preserving fields/tags.
   await page.locator('.profile-mini').click();
-  await expect(page.locator('.profile-panel')).toBeVisible();
+  const ownPanel = page.locator('.profile-panel');
+  await expect(ownPanel).toBeVisible();
+  // Own profile omits the redundant bottom npub/hex rows; the top Copy npub action remains.
+  await expect(ownPanel.locator('.profile-key', { hasText: /^(npub|hex)$/ })).toHaveCount(0);
+  await expect(ownPanel.getByRole('button', { name: /^copy npub$/i })).toBeVisible();
   await expect(page.locator('#own-username')).toHaveValue('Tester');
   await page.locator('#own-username').fill('Tester Prime');
   await page.locator('.profile-edit-form').getByRole('button', { name: /^save$/i }).click();

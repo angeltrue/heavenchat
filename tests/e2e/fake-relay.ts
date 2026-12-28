@@ -5,6 +5,10 @@ export interface FakeRelayOptions {
   deadRelays?: string[];
   /** Relays that store/broadcast events but never send NIP-01 OK (simulates stalled publishers). */
   silentOkRelays?: string[];
+  /** Events visible only on specific relays at boot (keyed by relay URL). */
+  relayOnlyEvents?: Record<string, unknown[]>;
+  /** Per-relay REQ response delay in milliseconds (simulates slow relays). */
+  relayDelays?: Record<string, number>;
 }
 
 /**
@@ -24,6 +28,7 @@ export async function installFakeRelay(page: Page, seedEvents: unknown[], opts: 
         published: [] as any[],
         publishedByRelay: new Map<string, any[]>(),
         relayOnlyEvents: new Map<string, any[]>(),
+        relayDelays: new Map<string, number>(),
         authEvents: [] as any[],
         rejectNext: null as null | { kind: number; content: string; message: string; seenRelays: Set<string> },
         offline: false,
@@ -37,6 +42,12 @@ export async function installFakeRelay(page: Page, seedEvents: unknown[], opts: 
         }
       };
       const norm = (url: string) => url.replace(/\/+$/, '');
+      for (const [url, events] of Object.entries(opts.relayOnlyEvents ?? {})) {
+        state.relayOnlyEvents.set(norm(url), [...(events as any[])]);
+      }
+      for (const [url, ms] of Object.entries(opts.relayDelays ?? {})) {
+        state.relayDelays.set(norm(url), Number(ms) || 0);
+      }
       const matchFilter = (f: any, ev: any): boolean => {
         if (f.ids && !f.ids.includes(ev.id)) return false;
         if (f.authors && !f.authors.includes(ev.pubkey)) return false;
@@ -148,8 +159,14 @@ export async function installFakeRelay(page: Page, seedEvents: unknown[], opts: 
             }
             this.subs.set(id, filters);
             const events = query(filters, this.url);
-            for (const ev of events) this.emit(['EVENT', id, ev]);
-            this.emit(['EOSE', id]);
+            const delay = state.relayDelays.get(this.url) ?? 0;
+            const respond = () => {
+              if (this.readyState !== 1 || !this.subs.has(id)) return;
+              for (const ev of events) this.emit(['EVENT', id, ev]);
+              this.emit(['EOSE', id]);
+            };
+            if (delay > 0) setTimeout(respond, delay);
+            else respond();
           } else if (type === 'CLOSE') {
             this.subs.delete(msg[1]);
           } else if (type === 'AUTH') {
