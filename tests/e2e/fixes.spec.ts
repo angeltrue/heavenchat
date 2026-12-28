@@ -1130,6 +1130,16 @@ test('Image previews work in geohash chat and Home, including persisted imeta-on
   await expect(homeImg).toBeVisible();
   await expect.poll(async () => homeImg.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0), { timeout: 6000 }).toBe(true);
   await expect(homeRow.locator('.media-caption')).toContainText('media.test');
+  // Loaded media can be hidden again, restoring the click-to-load placeholder and focus.
+  await expect(homeRow.locator('.media-hide-btn')).toBeVisible();
+  await homeRow.locator('.media-hide-btn').click();
+  await expect(homeRow.locator('img, audio, video')).toHaveCount(0);
+  await expect(homeRow.locator('.media-caption')).toHaveCount(0);
+  await expect(homeRow.locator('.media-load-btn')).toContainText(/load image/i);
+  await expect(homeRow.locator('.media-load-btn')).toBeFocused();
+  await homeRow.locator('.media-load-btn').click();
+  await expect(homeRow.locator('img.media-img')).toBeVisible();
+  await expect.poll(async () => homeRow.locator('img.media-img').evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0), { timeout: 6000 }).toBe(true);
 
   // Geohash channel chat renders the same click-to-load preview card.
   await homeRow.locator('.origin-badge', { hasText: '#u4pruy' }).click();
@@ -1142,6 +1152,9 @@ test('Image previews work in geohash chat and Home, including persisted imeta-on
   await expect(chatImg).toBeVisible();
   await expect.poll(async () => chatImg.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0), { timeout: 6000 }).toBe(true);
   await expect(chatRow.locator('.media-caption')).toContainText('media.test');
+  await chatRow.locator('.media-hide-btn').click();
+  await expect(chatRow.locator('img.media-img')).toHaveCount(0);
+  await expect(chatRow.locator('.media-load-btn')).toContainText(/load image/i);
 });
 
 test('Compact [react:<id8>:<emoji>] control messages collapse into toggleable reaction chips', async ({ page }, testInfo) => {
@@ -1263,6 +1276,10 @@ test('Encrypted image files send in geohash chat and DMs via Blossom with marker
   await expect.poll(async () => chatImg.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0), { timeout: 6000 }).toBe(true);
   await expect(chatRow.locator('.media-caption')).toContainText('sunset.jpg');
   await expect(chatRow.locator('.media-caption')).toContainText('decrypted locally');
+  await expect(chatRow.locator('.media-hide-btn')).toBeVisible();
+  await chatRow.locator('.media-hide-btn').click();
+  await expect(chatRow.locator('img.media-img')).toHaveCount(0);
+  await expect(chatRow.locator('.media-load-btn')).toContainText(/load image/i);
 
   // The stored Home row also hides the marker text and offers the click-to-load preview.
   await page.locator('.logo-btn').click();

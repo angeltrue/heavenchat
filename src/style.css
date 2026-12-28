@@ -2045,8 +2045,9 @@ audio.media-audio {
 
 .media-caption {
   display: flex;
+  align-items: center;
   justify-content: space-between;
-  gap: 1ch;
+  gap: 0.8ch;
   padding: 2px 0.8ch;
   border-top: 1px solid var(--line-soft);
   color: var(--dim);
@@ -2054,9 +2055,16 @@ audio.media-audio {
 }
 
 .media-caption-name {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.media-caption-link,
+.media-hide-btn {
+  flex: none;
 }
 
 .media-caption-link {

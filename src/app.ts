@@ -557,6 +557,7 @@ export class App {
   private trackers = new Set<RetryPublisher>();
   private miningCancels = new Set<() => void>();
   private mediaCleanup: (() => void)[] = [];
+  private mediaCardCleanup = new Map<HTMLElement, () => void>();
   private viewCleanups: (() => void)[] = [];
   private loadedMediaCount = 0;
 
@@ -1257,6 +1258,7 @@ export class App {
         // ignore
       }
     }
+    this.mediaCardCleanup.clear();
     this.loadedMediaCount = 0;
   }
 
@@ -4684,6 +4686,11 @@ export class App {
       card.append(row);
       return card;
     }
+    this.fillMediaPlaceholder(card, att);
+    return card;
+  }
+
+  private fillMediaPlaceholder(card: HTMLElement, att: MediaAttachment): HTMLButtonElement {
     const placeholder = createEl('div', { class: 'media-placeholder' });
     const label = att.kind === 'bitchat' ? `Load ${att.bitchatKind ?? 'encrypted media'}` : `Load ${att.kind}`;
     const btn = button(label, {
@@ -4701,7 +4708,34 @@ export class App {
     placeholder.append(createEl('div', { class: 'media-meta', text: metaBits.join(' · ') }));
     if (att.alt) placeholder.append(createEl('div', { class: 'media-alt', text: att.alt }));
     card.append(placeholder);
-    return card;
+    return btn;
+  }
+
+  private detachCardMedia(card: HTMLElement): boolean {
+    const cleanup = this.mediaCardCleanup.get(card);
+    if (!cleanup) return false;
+    this.mediaCardCleanup.delete(card);
+    const idx = this.mediaCleanup.indexOf(cleanup);
+    if (idx >= 0) this.mediaCleanup.splice(idx, 1);
+    try {
+      cleanup();
+    } catch {
+      // ignore
+    }
+    return true;
+  }
+
+  private releaseCardMedia(card: HTMLElement, decrementCount: boolean): void {
+    const hadCleanup = this.detachCardMedia(card);
+    card.classList.remove('is-loaded');
+    if (hadCleanup && decrementCount) this.loadedMediaCount = Math.max(0, this.loadedMediaCount - 1);
+  }
+
+  private hideLoadedMediaCard(card: HTMLElement, att: MediaAttachment): void {
+    this.releaseCardMedia(card, true);
+    clearEl(card);
+    const loadBtn = this.fillMediaPlaceholder(card, att);
+    loadBtn.focus({ preventScroll: true });
   }
 
   private showMediaError(card: HTMLElement, att: MediaAttachment, message: string): void {
@@ -4799,23 +4833,20 @@ export class App {
   }
 
   private renderLoadedMedia(card: HTMLElement, att: MediaAttachment, src: string, revoke?: () => void, fallbackIndex = 0): void {
+    // A fallback replaces the previous attempt inside the same card; drop its cleanup without touching the count.
+    this.detachCardMedia(card);
     clearEl(card);
     const session = this.session;
     const mediaBox = createEl('div', { class: 'media-loaded' });
     let el: HTMLImageElement | HTMLMediaElement;
     const onError = () => {
-      if (!card.isConnected || session !== this.session) return;
+      if (!card.isConnected || session !== this.session || !card.classList.contains('is-loaded')) return;
       const next = att.fallback[fallbackIndex];
       if (next) {
         this.renderLoadedMedia(card, att, next, undefined, fallbackIndex + 1);
         return;
       }
-      this.loadedMediaCount = Math.max(0, this.loadedMediaCount - 1);
-      try {
-        revoke?.();
-      } catch {
-        // ignore
-      }
+      this.releaseCardMedia(card, true);
       this.showMediaError(card, att, att.kind === 'image' ? 'Image could not be loaded from this host.' : 'Media could not be played from this host.');
     };
     if (att.kind === 'image' || (att.kind === 'bitchat' && att.bitchatKind === 'image')) {
@@ -4851,20 +4882,25 @@ export class App {
     }
     const cleanup = el instanceof HTMLMediaElement ? this.cleanupMediaEl(el, revoke) : () => revoke?.();
     this.mediaCleanup.push(cleanup);
+    this.mediaCardCleanup.set(card, cleanup);
     card.classList.add('is-loaded');
+    const caption = createEl('div', { class: 'media-caption' });
+    caption.append(createEl('span', { class: 'media-caption-name', text: att.filename ?? att.alt ?? mediaTypeLabel(att) }));
     if (att.kind === 'bitchat') {
       // The Blob URL is local; never link to the remote ciphertext blob.
-      mediaBox.append(createEl('div', { class: 'media-caption' }, createEl('span', { class: 'media-caption-name', text: att.filename ?? att.alt ?? mediaTypeLabel(att) }), createEl('span', { class: 'media-caption-link', text: 'decrypted locally' })));
+      caption.append(createEl('span', { class: 'media-caption-link', text: 'decrypted locally' }));
     } else {
-      mediaBox.append(
-        createEl(
-          'div',
-          { class: 'media-caption' },
-          createEl('span', { class: 'media-caption-name', text: att.filename ?? att.alt ?? mediaTypeLabel(att) }),
-          createEl('a', { class: 'media-caption-link', text: att.host, attrs: { href: att.url, target: '_blank', rel: 'noopener noreferrer nofollow', referrerpolicy: 'no-referrer' } }),
-        ),
-      );
+      caption.append(createEl('a', { class: 'media-caption-link', text: att.host, attrs: { href: att.url, target: '_blank', rel: 'noopener noreferrer nofollow', referrerpolicy: 'no-referrer' } }));
     }
+    caption.append(
+      button('hide', {
+        class: 'btn tiny ghost media-hide-btn',
+        title: 'Hide media',
+        attrs: { 'aria-label': 'Hide loaded media' },
+        onClick: () => this.hideLoadedMediaCard(card, att),
+      }),
+    );
+    mediaBox.append(caption);
     card.append(mediaBox);
   }
 

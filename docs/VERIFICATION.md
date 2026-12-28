@@ -10,7 +10,7 @@ The latest mobile usability pass adds a touch `[ : ]` command button that focuse
 
 The latest UI polish pass normalizes Home and channel chat row line metrics, aligns mobile settings rows and touch targets on a 44 px rhythm, gates every hover style behind `@media (hover: hover)` with transparent tap highlights (no sticky `:hover` after touch), clears the `[ : ]` active state when COMMAND is exited or erased, fixes profile/settings/menu copy and alignment, and removes remaining explanatory filler (issue 41).
 
-The latest consistency/privacy pass adds: Home renders quoted replies with the same `.quoted-reply` block and body split as geohash chat; blocked-user entries persist known usernames and blocked profiles are fetched so the block list remains identifiable after reload; and Privacy gains **Hide filtered messages**, which omits word-filtered rows completely across Home, geohash chat, Notes and DMs instead of showing placeholders (issues 43–45).
+The latest consistency/privacy pass adds: Home renders quoted replies with the same `.quoted-reply` block and body split as geohash chat; blocked-user entries persist known usernames and blocked profiles are fetched so the block list remains identifiable after reload; Privacy gains **Hide filtered messages**, which omits word-filtered rows completely across Home, geohash chat, Notes and DMs instead of showing placeholders (issues 43–45); and loaded media cards have a **hide** button that unloads/revokes the media and restores the click-to-load placeholder (issue 46).
 
 ## Scope delivered in this pass
 
@@ -38,7 +38,7 @@ The latest consistency/privacy pass adds: Home renders quoted replies with the s
 - **More relays:** `DEFAULT_RELAYS` expanded from 21 to 37 and now to 55 public relays, including high-coverage geo relays, `wss://offchain.pub` (used by older client releases), Bitchat's relay and other live public relays; the global geohash collector additionally subscribes to all 210 top-five-eligible relays from the 343-row upstream directory (234 unique relay URLs total).
 - **Cross-client DM compatibility:** gift-wrap and seal timestamps are backdated by at most 60 seconds (`dmTimestampSkewSecs = 60`) so even short-lookback recipient subscriptions catch up. Outbound wraps use strictly two-element `["p", recipient]` outer tags (plus the mined nonce tag when PoW > 0) and standard plaintext kind-14 rumors so every deployed client family can parse and render them. Outbound inbox resolution checks connected built-ins, the recipient's NIP-65 write/read relays, other connected relays (including geo), and a full built-in retry before publishing to the union of listed relays and all 55 built-ins (including `wss://offchain.pub` for older client releases). Unit tests unwrap heaven's wraps with `nostr-tools`' own NIP-17 `unwrapEvent` **and** run a strict NIP-17 interoperability check. E2E tests independently unwrap heaven-sent wraps with `nostr-tools/nip17.unwrapEvent` after exercising custom, NIP-65-write, geo-relay and NIP-65-read discovery paths and assert two-element p tags. Incoming rumors may omit the optional `id` field and receive the computed canonical id.
 - **Duplicate message IDs:** identical DM text sent twice within the same second previously produced the same rumor `id` (same pubkey/content/tags/created_at), causing recipients to deduplicate the second copy and leaving an un-updatable pending row. `sendDmContent()` now bumps `created_at` by up to 5 seconds until the rumor id is unique in the conversation; E2E freezes `Date.now` and verifies two distinct rumor ids are published.
-- **Bundle:** split the lazy embedded packet/media codec (`src/nostr/embedded.ts`, 2.26 KB gzip), media upload/resize chunk (`src/nostr/mediaUpload.ts`, 3.27 KB gzip), geo relay directory (4.24 KB gzip), Help content incl. vector logo builder (1.48 KB gzip), heavy legacy v2 codec (`src/nostr/legacyV2.ts`, 18.01 KB gzip, now lazily used for both legacy outbound wraps and inbound decryption), NIP-46 (10.13 KB gzip) and PoW worker (3.22 KB gzip) out of the main bundle; initial JS is 99.05 KB gzip, under the 100 KB budget.
+- **Bundle:** split the lazy embedded packet/media codec (`src/nostr/embedded.ts`, 2.26 KB gzip), media upload/resize chunk (`src/nostr/mediaUpload.ts`, 3.27 KB gzip), geo relay directory (4.24 KB gzip), Help content incl. vector logo builder (1.48 KB gzip), heavy legacy v2 codec (`src/nostr/legacyV2.ts`, 18.01 KB gzip, now lazily used for both legacy outbound wraps and inbound decryption), NIP-46 (10.13 KB gzip) and PoW worker (3.22 KB gzip) out of the main bundle; initial JS is 99.24 KB gzip, under the 100 KB budget.
 
 ## Command results
 
@@ -54,19 +54,19 @@ The latest consistency/privacy pass adds: Home renders quoted replies with the s
 ### Bundle report (`npm run check:bundle`, level-9 gzip)
 
 ```
-initial index-CW6oN_ZE.js      337.65 KB raw    99.05 KB gzip   (budget 100.00 KB)
-initial style-CWh7S1vn.css      54.79 KB raw    10.85 KB gzip   (budget  14.00 KB)
+initial index-C7O-2a9X.js      338.35 KB raw    99.24 KB gzip   (budget 100.00 KB)
+initial style-B1iL_fca.css      54.87 KB raw    10.86 KB gzip   (budget  14.00 KB)
 initial HTML                     1.60 KB raw     0.69 KB gzip   (included)
-initial JS + CSS + HTML                        110.59 KB gzip   (budget 125.00 KB)
+initial JS + CSS + HTML                        110.78 KB gzip   (budget 125.00 KB)
 lazy    helpContent-B-fiokiH.js  3.74 KB raw     1.48 KB gzip
 lazy    geoRelays-BaVHfPby.js     9.53 KB raw     4.24 KB gzip
-lazy    embedded-C_MqBtRF.js     5.21 KB raw     2.26 KB gzip
-lazy    mediaUpload-Cz2MgylM.js   7.27 KB raw     3.27 KB gzip
-lazy    legacyV2-6SYgIg0t.js    47.51 KB raw    18.01 KB gzip
-lazy    nip46-DKIGF2oZ.js       31.90 KB raw    10.13 KB gzip
+lazy    embedded-jo1d5WoB.js     5.21 KB raw     2.26 KB gzip
+lazy    mediaUpload-Dxrs19P1.js   7.27 KB raw     3.27 KB gzip
+lazy    legacyV2-DcPsyAKh.js    47.51 KB raw    18.01 KB gzip
+lazy    nip46-3PV2yCLt.js       31.90 KB raw    10.13 KB gzip
 lazy    pow.worker-DIDpRQoM.js   7.36 KB raw     3.22 KB gzip
-all JS chunks                                  141.67 KB gzip   (budget 175.00 KB)
-all JS + CSS                                   152.52 KB gzip   (budget 200.00 KB)
+all JS chunks                                  141.86 KB gzip   (budget 175.00 KB)
+all JS + CSS                                   152.71 KB gzip   (budget 200.00 KB)
 web fonts                                        0.00 KB        (budget   0.00 KB)
 ```
 
@@ -152,6 +152,7 @@ Skipped tests are intentional `test.skip` project gating. Run everything with `n
 43. **Home replies looked different from geohash chat replies:** `buildHomeStoredRow()` rendered the raw `> @sender: snippet\nbody` wire text, while geohash rows parsed the quote and rendered a `.quoted-reply` block above the body. Home now uses the same `parseQuotedReply()` / `buildQuotedReplyEl()` path (body, action detection, filtering and media extraction all use the reply body), and E2E checks identical quote text and body on a reply sent from a channel.
 44. **Blocked list showed `anon#xxxx` after reload:** blocked entries stored only pubkeys and profile fetching explicitly skipped blocked pubkeys. `heaven:blocked:v1` now persists `{ pubkey, name? }` entries (backward-compatible with the old string array), captures the known nickname/profile name when blocking, displays the stored name immediately after reload, and fetches kind-0 profiles for blocked pubkeys when blocking or opening Filters (updating the list in place when results arrive). E2E blocks a channel user, verifies the stored name, reloads, and confirms the fetched profile name appears in the blocked list.
 45. **Word-filtered placeholders still exposed hidden messages:** added a Privacy toggle **Hide filtered messages** (`hideFiltered`, persisted/sanitized by `parseSettings`). When enabled, messages matching the word filter are omitted entirely (no placeholder row/reveal button, even if previously revealed) from Home, geohash chat, Notes and DM threads; day separators are only emitted for visible rows, all-hidden DM threads show the normal empty state, and the view refreshes immediately when the toggle, block list or word filter changes. E2E covers Home, channel, Notes, DM, reload persistence, and both mobile privacy toggle alignments.
+46. **Loaded media could not be hidden again:** every loaded image/audio/video card (including encrypted Blob media) now shows a caption bar `[ hide ]` control. Hiding detaches that card's cleanup, pauses audio/video, removes `src`, revokes local Blob URLs, decrements the preview budget and restores the click-to-load placeholder while focusing its Load button; fallback/error cleanup uses the same per-card registry so retained URLs and preview counts stay accurate. E2E verifies hide, placeholder restoration, focus and reload on Home/chat plus hide on decrypted Blob media.
 
 ## Live-network DM verification
 
