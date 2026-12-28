@@ -57,10 +57,11 @@ Pass `--host 0.0.0.0` to `./start.sh` to expose the dev server on your network.
 - **Notes:** separate read-only kind-1 browser across all geohashes or a single channel.
 - **DMs:** NIP-17 encrypted messages with kind-10050/NIP-65 relay discovery, Bitchat/glub dual-format compatibility, interoperable DM reactions (standard NIP-17 kind-7 plus compact Bitchat/glub controls), click-to-load media, and historical replay that stays read.
 - **Identity and signers:** remembered random `angelNNNN` key, local key import/export, NIP-07 extension, and lazy NIP-46 remote signer.
+- **Profiles:** kind-0 usernames load from built-ins, active/near relays and missing authors' NIP-65 relays with early-EOSE grace, update Home/chat/Notes/DM rows in place, and fill names when events omit an `n` tag; blocking an unloaded profile force-refreshes its username into the blocked list.
 - **Media:** metadata-stripped JPEG uploads to standard public Blossom URLs with NIP-92 `imeta` tags (displayed by other clients), click-to-load inbound/Bitchat media, public profile picture upload, and a **hide** control to unload previews again.
 - **Filters and appearance:** word filter, blocked users, NIP-13 proof-of-work (worker-mined outgoing geohash chat/reactions at ≥16 bits and DM wraps, incoming minimums), seven monochrome 24-shade schemes (default **Aperture** amber), and a scanlines/glow toggle.
 - **Privacy:** a Privacy settings tab with **Hide timestamps** (hides message times, DM list times, day separators and timestamp screen-reader labels locally) and **Hide filtered messages** (omits word-filtered message rows entirely instead of showing placeholders); both persist locally while leaving protocol events unchanged.
-- **Vim-style shell:** NORMAL/INSERT/COMMAND modes, footer-only navigation, `:` commands, message menu, and panic wipe (`Ctrl+Shift+X`, `ZQ`, `:panic`).
+- **Vim-style shell:** NORMAL/INSERT/COMMAND modes (the selected composer mode persists across Home/geohash switches and reloads), footer-only navigation, `:` commands, message menu, and panic wipe (`Ctrl+Shift+X`, `ZQ`, `:panic`). The active geohash reopens on reload; leaving to Home clears it.
 
 ## Keys and commands
 
@@ -81,5 +82,5 @@ Pass `--host 0.0.0.0` to `./start.sh` to expose the dev server on your network.
 - Static client with fixed relay URLs in `src/config.ts`; no backend, accounts, cookies, analytics, or telemetry.
 - Local keys are encrypted at rest: `localStorage` (`heaven:identity:v1`) holds only an AES-GCM envelope (`v:2`, random IV, ciphertext) whose non-extractable `CryptoKey` lives in IndexedDB `heaven-vault`/`keys`/`identity`, so the remembered identity survives reloads without storing secret material in plaintext. Legacy plaintext records are migrated and removed on boot; if secure storage is unavailable the key stays session-only and nothing plaintext is persisted. Panic wipe clears the vault key, storage, drafts, decrypted DMs, workers, subscriptions, and reloads a fresh identity. Decrypted DMs and drafts are memory-only.
 - Strict production CSP is injected at build time and mirrored in `public/_headers` for hosts that support custom headers. All DOM is built with safe DOM APIs; media loads only on click.
-- Public geohash history is stored locally under `heaven:geochat:v1` for 3 days. DMs are never persisted.
+- Public geohash history is stored locally under `heaven:geochat:v1` for 3 days, and `heaven:ui:v1` stores only the composer mode and active geohash (cleared by panic wipe). DMs are never persisted.
 

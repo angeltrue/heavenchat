@@ -4,7 +4,7 @@ import * as nip19 from 'nostr-tools/nip19';
 import { unwrapEvent as unwrapNip17Event } from 'nostr-tools/nip17';
 import { verifyEvent } from 'nostr-tools/pure';
 import { buildSeed, makeEvent, makeDmWrap, makeLegacyDmWrap, profileEvent, unwrapDmWrap, unwrapLegacyDmWrap } from './seed';
-import { connectionList, installFakeRelay, publishedEvents, publishedOn, pushEvent, seedRelayOnly } from './fake-relay';
+import { connectionList, installFakeRelay, publishedEvents, publishedOn, pushEvent, seedEvents, seedRelayOnly } from './fake-relay';
 import { bootFresh, dismissToast, enterInsert, joinChannel, openFold, openMessageMenu, openSettings, switchIdentity } from './helpers';
 import { decodeBitchatEmbedded, decodeBitchatEmbeddedPacket, encodeBitchatEmbedded, parseBitchatPacket } from '../../src/nostr/embedded';
 import { base64UrlToBytes } from '../../src/utils';
@@ -2024,4 +2024,112 @@ test('Historical DMs replayed on reload appear as old read history, not new unre
   await pushEvent(page, makeDmWrap(seed.identities.carol, seed.identities.me.pk, 'fresh live dm from carol', { tags: [['p', seed.identities.me.pk]], createdAt: now + 10 }).wrap);
   await expect(page.locator('#toast-root .toast')).toContainText('Encrypted message from @', { timeout: 10_000 });
   await expect(page.locator('.dm-item', { hasText: 'Carol' }).locator('.dm-unread')).toHaveText('1');
+});
+
+test('Composer mode and active geohash persist across Home/channel switches and reloads', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'desktop flow');
+  const seed = buildSeed();
+  await installFakeRelay(page, seed.events);
+  await bootFresh(page);
+  await switchIdentity(page, seed.identities.me.nsec, 'Tester');
+  const chip = page.locator('.mode-chip');
+  const input = page.locator('#composer-input');
+  const uiState = async () => JSON.parse((await page.evaluate(() => localStorage.getItem('heaven:ui:v1'))) || '{}');
+
+  // Enter INSERT on Home, switch to a geohash via the Home origin badge, and keep INSERT focused.
+  await chip.click();
+  await expect(chip).toContainText('INSERT');
+  await expect(input).toBeFocused();
+  await page.locator('.home-msg .origin-badge', { hasText: '#u4pruy' }).first().click();
+  await expect(page.locator('.top-title')).toHaveText('#u4pruy');
+  await expect(chip).toContainText('INSERT');
+  await expect(input).toBeFocused();
+  expect(await uiState()).toMatchObject({ mode: 'insert', geohash: 'u4pruy' });
+
+  // Reload inside the channel restores both the channel and INSERT mode.
+  await page.reload();
+  await expect(page.locator('.app-shell')).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator('.top-title')).toHaveText('#u4pruy', { timeout: 10_000 });
+  await expect(chip).toContainText('INSERT');
+  await expect(input).toBeFocused();
+
+  // Switching Home in INSERT keeps INSERT focused after reload too.
+  await page.locator('.footer-nav .nav-btn[aria-label="Home"]').click();
+  await expect(page.locator('.top-title')).toHaveText('Home');
+  await expect(chip).toContainText('INSERT');
+  await expect(input).toBeFocused();
+  expect(await uiState()).toEqual({ mode: 'insert' });
+  await page.reload();
+  await expect(page.locator('.app-shell')).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator('.top-title')).toHaveText('Home');
+  await expect(chip).toContainText('INSERT');
+  await expect(input).toBeFocused();
+
+  // Switching NORMAL off and back on persists too, and Home reload does not reopen the old channel.
+  await chip.click();
+  await expect(chip).toContainText('NORMAL');
+  await page.locator('.home-msg .origin-badge', { hasText: '#u4pruy' }).first().click();
+  await expect(page.locator('.top-title')).toHaveText('#u4pruy');
+  await expect(chip).toContainText('NORMAL');
+  await page.reload();
+  await expect(page.locator('.app-shell')).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator('.top-title')).toHaveText('#u4pruy', { timeout: 10_000 });
+  await expect(chip).toContainText('NORMAL');
+  await page.locator('.footer-nav .nav-btn[aria-label="Home"]').click();
+  await expect(page.locator('.top-title')).toHaveText('Home');
+  await page.reload();
+  await expect(page.locator('.app-shell')).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator('.top-title')).toHaveText('Home');
+  await expect(chip).toContainText('NORMAL');
+});
+
+test('Profiles load through NIP-65 relays and fill Home/channel names when messages carry no n tag', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'desktop flow');
+  const seed = buildSeed();
+  const now = Math.floor(Date.now() / 1000);
+  seed.events.push(makeEvent(seed.identities.carol, 10002, [['r', 'wss://write.custom.test']], '', now - 6000));
+  const carolProfile = profileEvent(seed.identities.carol, { name: 'carol', display_name: 'Carol' }, now - 5000);
+  await installFakeRelay(page, seed.events);
+  await page.addInitScript(({ relayUrl, events }) => {
+    (window as any).__heavenTest?.seedRelayOnly?.(relayUrl, events);
+  }, { relayUrl: 'wss://write.custom.test', events: [carolProfile] });
+  await bootFresh(page);
+  await switchIdentity(page, seed.identities.me.nsec, 'Tester');
+
+  const homeRow = page.locator('.home-msg', { hasText: 'no nickname here' });
+  await expect(homeRow).toBeVisible({ timeout: 10_000 });
+  await expect(homeRow.locator('.nick')).toHaveText(new RegExp(`^Carol#${suffix(seed.identities.carol.pk)}$`), { timeout: 15_000 });
+
+  await joinChannel(page, 'u4pruy');
+  const chatRow = page.locator('.chat-msg', { hasText: 'no nickname here' });
+  await expect(chatRow.locator('.nick')).toHaveText(new RegExp(`^Carol#${suffix(seed.identities.carol.pk)}$`), { timeout: 10_000 });
+});
+
+test('Blocking an unloaded profile force-refreshes its username into the blocked list', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'desktop flow');
+  const seed = buildSeed();
+  await installFakeRelay(page, seed.events);
+  await bootFresh(page);
+  await switchIdentity(page, seed.identities.me.nsec, 'Tester');
+  // Let the first profile lookup for Carol (absent from the seed) finish and mark it missing.
+  await page.waitForTimeout(300);
+  await joinChannel(page, 'u4pruy');
+  const carolRow = page.locator('.chat-msg', { hasText: 'no nickname here' });
+  await expect(carolRow).toBeVisible({ timeout: 10_000 });
+  await expect(carolRow.locator('.nick')).toHaveText(new RegExp(`^anon#${suffix(seed.identities.carol.pk)}$`));
+
+  // Carol's profile becomes available only after the earlier lookup missed.
+  const now = Math.floor(Date.now() / 1000);
+  await seedEvents(page, [profileEvent(seed.identities.carol, { name: 'carol', display_name: 'Carol' }, now - 500)]);
+  await openMessageMenu(carolRow);
+  await page.locator('.msg-menu .menu-item', { hasText: /^Block$/ }).click();
+  await expect(carolRow).toHaveCount(0);
+
+  await openSettings(page, 'filters');
+  await openFold(page, 'blocked');
+  await expect(page.locator('.blocked-list')).toContainText(`Carol#${suffix(seed.identities.carol.pk)}`, { timeout: 10_000 });
+  await expect(page.locator('.blocked-list')).not.toContainText('anon');
+  await expect.poll(async () => page.evaluate(() => JSON.parse(localStorage.getItem('heaven:blocked:v1') || '[]'))).toEqual(
+    expect.arrayContaining([expect.objectContaining({ pubkey: seed.identities.carol.pk, name: 'Carol' })]),
+  );
 });

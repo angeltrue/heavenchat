@@ -1,3 +1,12 @@
+import { createEl } from './ui/dom';
+
+export interface HelpCommandRow {
+  name: string;
+  args?: string;
+  description: string;
+  aliases?: string[];
+}
+
 export const HELP_LOGO = [
   '██╗  ██╗███████╗ █████╗ ██╗   ██╗███████╗███╗   ██╗',
   '██║  ██║██╔════╝██╔══██╗██║   ██║██╔════╝████╗  ██║',
@@ -107,3 +116,60 @@ export const MENU_DESCRIPTIONS: HelpKey[] = [
   { keys: 'Copy', action: 'Copy text' },
   { keys: 'Delete', action: 'Delete note' },
 ];
+
+/** Build the lazy Help overlay body; the shell/header are supplied by the app. */
+export function buildHelpBody(body: HTMLElement, header: HTMLElement, commands: readonly HelpCommandRow[]): void {
+  const hero = createEl('section', { class: 'help-hero' });
+  hero.append(
+    buildHelpLogoSvg(),
+    createEl('p', { class: 'help-tagline', text: HELP_TAGLINE }),
+  );
+  const links = createEl('p', { class: 'help-links' });
+  links.append(
+    createEl('a', {
+      class: 'help-link',
+      text: HELP_LINK_TEXT,
+      title: 'GitHub repository',
+      attrs: { href: HELP_LINK_URL, target: '_blank', rel: 'noopener noreferrer' },
+    }),
+  );
+  hero.append(links);
+  body.append(hero);
+
+  const grid = createEl('div', { class: 'help-grid' });
+  const keySection = (title: string, items: HelpKey[]): HTMLElement => {
+    const sec = createEl('section', { class: 'help-section' });
+    sec.append(createEl('h3', { text: title }));
+    const dl = createEl('dl', { class: 'key-list' });
+    for (const k of items) dl.append(createEl('dt', {}, createEl('kbd', { text: k.keys })), createEl('dd', { text: k.action }));
+    sec.append(dl);
+    return sec;
+  };
+  grid.append(keySection('NORMAL', NORMAL_KEYS), keySection('INSERT', INSERT_KEYS), keySection('GLOBAL', GLOBAL_KEYS));
+
+  const menuSec = createEl('section', { class: 'help-section' });
+  menuSec.append(createEl('h3', { text: 'Message menu' }));
+  const mdl = createEl('dl', { class: 'key-list' });
+  for (const m of MENU_DESCRIPTIONS) mdl.append(createEl('dt', {}, createEl('kbd', { text: m.keys })), createEl('dd', { text: m.action }));
+  menuSec.append(mdl);
+  grid.append(menuSec);
+
+  const cmdSec = createEl('section', { class: 'help-section help-wide' });
+  const cmdFold = createEl('details', { class: 'help-fold' }) as HTMLDetailsElement;
+  cmdFold.append(createEl('summary', { class: 'help-fold-summary', text: `commands (${commands.length})` }));
+  cmdFold.append(createEl('p', { class: 'help-lead', text: 'Press : or tap [ : ] · / is literal' }));
+  const cmdList = createEl('div', { class: 'cmd-list' });
+  for (const c of commands) {
+    const row = createEl('div', { class: 'cmd-row' });
+    const name = createEl('code', { class: 'cmd-name', text: `:${c.name}${c.args ? ` ${c.args}` : ''}` });
+    const desc = createEl('span', { class: 'cmd-desc', text: c.description + (c.aliases?.length ? ` (${c.aliases.map((a) => `:${a}`).join(', ')})` : '') });
+    row.append(name, desc);
+    cmdList.append(row);
+  }
+  cmdFold.append(cmdList);
+  cmdSec.append(cmdFold);
+  grid.append(cmdSec);
+
+  body.append(grid);
+  header.querySelector<HTMLElement>('.overlay-close')?.focus({ preventScroll: true });
+}

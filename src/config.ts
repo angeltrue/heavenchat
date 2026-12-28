@@ -150,6 +150,7 @@ export const STORAGE_KEYS = {
   wordFilter: 'heaven:wordfilter:v1',
   blocked: 'heaven:blocked:v1',
   identity: 'heaven:identity:v1',
+  ui: 'heaven:ui:v1',
 } as const;
 
 export const NIP46_PERMS = [

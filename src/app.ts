@@ -362,6 +362,8 @@ export class RetryPublisher {
   }
 }
 
+type ComposerMode = 'normal' | 'insert' | 'command';
+
 interface IdentityUiState {
   error?: string;
   busy: boolean;
@@ -499,6 +501,7 @@ export class App {
     INSERT_KEYS: { keys: string; action: string }[];
     GLOBAL_KEYS: { keys: string; action: string }[];
     MENU_DESCRIPTIONS: { keys: string; action: string }[];
+    buildHelpBody: (body: HTMLElement, header: HTMLElement, commands: readonly { name: string; args?: string; description: string; aliases?: string[] }[]) => void;
   } | null = null;
 
   private profiles = new Map<string, Profile>();
@@ -506,6 +509,9 @@ export class App {
   private profileMissing = new Map<string, number>();
   private profileQueue = new Set<string>();
   private profileFlushTimer: number | null = null;
+  private profileFetchPromise: Promise<typeof import('./nostr/profileFetch')> | null = null;
+  private blockedProfilesQueued = false;
+  private blockedProfilesForce = false;
   private npubCache = new Map<string, string>();
 
   private overlay: OverlayState | null = null;
@@ -547,7 +553,11 @@ export class App {
   private dmDuplicateCount = 0;
   private recipientInboxCache = new Map<string, RecipientInbox & { at: number }>();
 
-  private mode: 'normal' | 'insert' | 'command' = 'normal';
+  private mode: ComposerMode = 'normal';
+  private savedMode: ComposerMode = 'normal';
+  private pendingRestoreGeohash: string | null = null;
+  private suppressComposerBlur = false;
+  private pointerViewSwitchAt = 0;
   private normalPrefix = '';
   private composerBlurTimer: number | null = null;
   private ac: AutocompleteState | null = null;
@@ -578,6 +588,7 @@ export class App {
   private refs: ShellRefs | null = null;
   private globalClickHandler: ((ev: MouseEvent) => void) | null = null;
   private globalKeyHandler: ((ev: KeyboardEvent) => void) | null = null;
+  private viewSwitchPointerHandler: ((ev: PointerEvent) => void) | null = null;
   private visualViewportHandler: (() => void) | null = null;
   private resizeHandler: (() => void) | null = null;
   private hasEntered = false;
@@ -608,6 +619,7 @@ export class App {
     this.popupRoot = byId('popup-root');
     this.toastRoot = byId('toast-root');
     this.loadPrefs();
+    this.loadUiState();
     this.notesFeeds.set('all', this.newFeed('notes'));
     this.loadGeoHistory();
     this.applyVisual();
@@ -791,6 +803,21 @@ export class App {
     } else if (bres.error === 'unavailable') {
       this.storageWarning = true;
     }
+  }
+
+  private loadUiState(): void {
+    const res = storageGet(this.storage, STORAGE_KEYS.ui);
+    const r = (res.ok && res.value ? safeJsonParse(res.value) : null) as Record<string, unknown> | null;
+    if (!r || typeof r !== 'object') return;
+    if (r.mode === 'normal' || r.mode === 'insert' || r.mode === 'command') this.savedMode = r.mode;
+    const g = typeof r.geohash === 'string' ? normalizeGeohash(r.geohash) : null;
+    if (g) this.pendingRestoreGeohash = g;
+  }
+
+  private persistUiState(): void {
+    const geohash = this.view === 'channel' ? this.channelChat?.geohash : undefined;
+    this.savedMode = this.mode;
+    storageSet(this.storage, STORAGE_KEYS.ui, JSON.stringify({ mode: this.mode, ...(geohash ? { geohash } : {}) }));
   }
 
   private normalizeWords(input: string[]): string[] {
@@ -1020,7 +1047,9 @@ export class App {
       try {
         const raw = await this.pool.query(this.settings.relays, [{ kinds: [KINDS.metadata], authors: [own], limit: 1 }], 2500);
         if (session !== this.session || !this.auth) return;
-        const profile = this.profileFromRaw(raw, own);
+        const profileMod = await this.loadProfileFetch();
+        if (session !== this.session || !this.auth) return;
+        const profile = profileMod.profileFromRawEvents(raw, own);
         if (profile) {
           this.setProfile(profile);
           real = true;
@@ -1347,6 +1376,16 @@ export class App {
       clearTimeout(this.profileFlushTimer);
       this.profileFlushTimer = null;
     }
+    if (this.composerBlurTimer !== null) {
+      clearTimeout(this.composerBlurTimer);
+      this.composerBlurTimer = null;
+    }
+    this.suppressComposerBlur = false;
+    this.pointerViewSwitchAt = 0;
+    this.blockedProfilesQueued = false;
+    this.blockedProfilesForce = false;
+    this.blockedProfileRequests.clear();
+    this.blockedProfilesInFlight = false;
     if (this.dmQueueTimer !== null) {
       clearTimeout(this.dmQueueTimer);
       this.dmQueueTimer = null;
@@ -1433,10 +1472,11 @@ export class App {
     this.historyIndex = -1;
     this.historyStash = '';
     this.composerText = '';
+    this.commandBuffer = '';
     this.mentionTokens = [];
     this.replyTo = null;
     this.ac = null;
-    this.mode = 'normal';
+    this.mode = this.savedMode;
     this.normalPrefix = '';
     this.revealedIds.clear();
     this.deletedPublicReactionIds.clear();
@@ -1490,8 +1530,24 @@ export class App {
     void this.startGeoGlobalCollector(session);
     this.startDmInbox(session);
     void this.loadOwnInbox(session);
+    const restoreGeohash = this.pendingRestoreGeohash;
+    this.pendingRestoreGeohash = null;
+    if (restoreGeohash) void this.openChannel(restoreGeohash);
+    this.ensureProfilesForGeoHistory();
     if (this.view === 'dms') this.renderCurrentView();
     if (this.view === 'home' || this.view === 'channel' || this.view === 'notes') this.renderComposerState();
+    if (!restoreGeohash) this.focusComposerForMode();
+  }
+
+  private ensureProfilesForGeoHistory(): void {
+    const pks = new Set<string>();
+    outer: for (const list of this.geoHistory.values()) {
+      for (const msg of list) {
+        if (!this.blocked.has(msg.pubkey)) pks.add(msg.pubkey);
+        if (pks.size >= DEFAULTS.profileBatch * 4) break outer;
+      }
+    }
+    if (pks.size) this.ensureProfiles([...pks]);
   }
 
   private async loadOwnInbox(session: number): Promise<void> {
@@ -1931,10 +1987,14 @@ export class App {
     });
     composerInput.addEventListener('focus', () => this.onComposerFocus());
     composerInput.addEventListener('blur', () => {
+      if (this.suppressComposerBlur) return;
       if (this.composerBlurTimer !== null) window.clearTimeout(this.composerBlurTimer);
       this.composerBlurTimer = window.setTimeout(() => {
         this.composerBlurTimer = null;
-        if (document.activeElement !== this.refs?.composerInput) this.onComposerBlur();
+        if (document.activeElement === this.refs?.composerInput) return;
+        // Navigating between Home/channel/Notes/DMs keeps the selected editor mode.
+        if (this.mode === 'insert' && ((this.pointerViewSwitchAt > 0 && performance.now() - this.pointerViewSwitchAt < 1500) || this.isViewSwitchControl(document.activeElement))) return;
+        this.onComposerBlur();
       }, 0);
     });
     composerInput.addEventListener('pointerdown', (ev) => {
@@ -2151,7 +2211,12 @@ export class App {
     this.historyIndex = -1;
     this.historyStash = '';
     this.commandBuffer = '';
-    if (blurInput) this.refs?.composerInput.blur();
+    this.persistUiState();
+    if (blurInput) {
+      this.suppressComposerBlur = true;
+      this.refs?.composerInput.blur();
+      this.suppressComposerBlur = false;
+    }
     this.renderComposerState();
   }
 
@@ -2173,7 +2238,7 @@ export class App {
     this.saveComposerDraft();
     this.ac = null;
     this.hideAutocomplete();
-    this.exitComposerMode(true);
+    this.blurComposerSilently();
     this.normalPrefix = '';
   }
 
@@ -2520,6 +2585,7 @@ export class App {
     const touched = new Set<string>();
     const homeNew: { geohash: string; record: StoredChatMessage }[] = [];
     const controls: { target: string; emoji: string; pubkey: string; eventId: string }[] = [];
+    const profileAuthors = new Set<string>();
     const open = this.channelChat;
     for (const parsed of batch) {
       if (parsed.created_at < cutoff) continue;
@@ -2530,6 +2596,8 @@ export class App {
         controls.push({ ...control, pubkey: parsed.pubkey, eventId: parsed.id });
         continue;
       }
+      profileAuthors.add(parsed.pubkey);
+      for (const pk of extractMentionPubkeys(parsed.content, parsed.raw.tags)) profileAuthors.add(pk);
       const record: StoredChatMessage = {
         id: parsed.id,
         pubkey: parsed.pubkey,
@@ -2562,6 +2630,7 @@ export class App {
     for (const item of homeNew) this.resolvePendingGeoControls(item.record.id);
     for (const c of controls) this.applyGeoControl(c);
     if (homeNew.length) this.onHomeStoredBatch(homeNew);
+    if (profileAuthors.size) this.ensureProfiles([...profileAuthors]);
   }
 
   private scheduleHomeRefresh(): void {
@@ -2656,6 +2725,7 @@ export class App {
     if (chat.ownPubkey) {
       this.recordGeoParticipant(chat, chat.ownPubkey, this.ownBaseName(), now);
     }
+    this.ensureProfiles([...chat.participants.keys()]);
     return chat;
   }
 
@@ -2671,6 +2741,8 @@ export class App {
     this.loadComposerForView();
     this.renderCurrentView();
     this.updateChrome();
+    this.persistUiState();
+    this.focusComposerForMode();
   }
 
   private async notesQuery(scope: string): Promise<{ relays: string[]; filter: Record<string, unknown> }> {
@@ -2695,6 +2767,8 @@ export class App {
     this.loadComposerForView();
     this.renderCurrentView();
     this.updateChrome();
+    this.persistUiState();
+    this.focusComposerForMode();
     const feed = this.notesFeed;
     if (feed.loaded) {
       this.restoreNotesScrollIfPossible();
@@ -2780,6 +2854,8 @@ export class App {
     this.loadComposerForView();
     this.renderCurrentView();
     this.updateChrome();
+    this.persistUiState();
+    this.focusComposerForMode();
     void this.startChannelChat(chat);
   }
 
@@ -2851,6 +2927,7 @@ export class App {
       this.applyChannelReactionControl(chat, { ...control, pubkey: parsed.pubkey, eventId: parsed.id });
       return;
     }
+    this.ensureProfiles([parsed.pubkey, ...extractMentionPubkeys(parsed.content, parsed.raw.tags)]);
     const msg: ChatMessage = {
       id: parsed.id,
       pubkey: parsed.pubkey,
@@ -3531,6 +3608,10 @@ export class App {
 
   private homeMessageName(nickname: string | undefined, pubkey: string): string {
     let base = normalizeNickname(nickname ?? '');
+    if (!base) {
+      const p = this.profiles.get(pubkey);
+      base = normalizeNickname(p?.display_name || p?.name || '');
+    }
     if (base && this.isWordFiltered(base)) base = '';
     return geohashDisplayName(base, pubkey);
   }
@@ -4343,8 +4424,11 @@ export class App {
   /** Strict geohash-chat name: event/roster nickname or anon, always #last4 of the signing key. */
   private chatName(pubkey: string, nickname?: string, applyFilter = true): string {
     const chat = this.channelChat;
-    const nick = normalizeNickname(nickname ?? chat?.participants.get(pubkey)?.nickname ?? '');
-    let base = nick;
+    let base = normalizeNickname(nickname ?? chat?.participants.get(pubkey)?.nickname ?? '');
+    if (!base) {
+      const p = this.profiles.get(pubkey);
+      base = normalizeNickname(p?.display_name || p?.name || '');
+    }
     if (applyFilter && base && this.isWordFiltered(base)) base = '';
     return geohashDisplayName(base, pubkey);
   }
@@ -4373,6 +4457,15 @@ export class App {
     }
   }
 
+  private loadProfileFetch(): Promise<typeof import('./nostr/profileFetch')> {
+    return (this.profileFetchPromise ??= import('./nostr/profileFetch'));
+  }
+
+  /** Relays asked first for kind-0 profiles: built-ins, active channel and DM inbox relays. */
+  private profileFetchRelays(): string[] {
+    return [...new Set([...this.settings.relays, ...(this.channelChat?.relays ?? []), ...this.inboxRelays])];
+  }
+
   private setProfile(p: Profile): boolean {
     const existing = this.profiles.get(p.pubkey);
     if (existing && (existing.created_at > p.created_at || (existing.created_at === p.created_at && existing.eventId <= p.eventId))) {
@@ -4385,32 +4478,19 @@ export class App {
       const first = this.profiles.keys().next();
       if (!first.done) this.profiles.delete(first.value);
     }
+    if (this.blocked.has(p.pubkey)) {
+      const name = normalizeNickname(p.display_name || p.name || '');
+      if (name && name !== 'anon' && this.blockedNames.get(p.pubkey) !== name) {
+        this.blockedNames.set(p.pubkey, name);
+        this.persistBlocked();
+      }
+    }
     return true;
-  }
-
-  private profileFromRaw(rawEvents: { event: unknown }[], pubkey: string): Profile | null {
-    // Deduplicate relay copies by id and try only the newest few before doing
-    // expensive Schnorr verification; a burst from 20+ relays must not block the UI.
-    const seen = new Set<string>();
-    const candidates: Record<string, unknown>[] = [];
-    for (const item of rawEvents) {
-      const r = item.event as Record<string, unknown> | null;
-      if (!r || typeof r !== 'object') continue;
-      if (r.kind !== KINDS.metadata || r.pubkey !== pubkey) continue;
-      if (typeof r.id !== 'string' || !/^[0-9a-f]{64}$/.test(r.id) || seen.has(r.id)) continue;
-      seen.add(r.id);
-      candidates.push(r);
-    }
-    candidates.sort((a, b) => (Number(b.created_at) || 0) - (Number(a.created_at) || 0) || String(b.id).localeCompare(String(a.id)));
-    for (const cand of candidates.slice(0, 8)) {
-      const ev = validateEventShape(cand, { maxContentChars: DEFAULTS.maxProfileBytes, maxContentBytes: DEFAULTS.maxProfileBytes, checkFuture: false });
-      if (ev && ev.kind === KINDS.metadata && ev.pubkey === pubkey) return parseProfileEvent(ev);
-    }
-    return null;
   }
 
   private async flushProfileQueue(): Promise<void> {
     if (!this.pool || !this.auth) return;
+    const session = this.session;
     while (this.profileQueue.size > 0) {
       const batch: string[] = [];
       for (const pk of [...this.profileQueue]) {
@@ -4422,28 +4502,25 @@ export class App {
         }
       }
       if (!batch.length) break;
-      const session = this.session;
-      let raw: { event: unknown }[] = [];
+      let found = new Map<string, Profile>();
       try {
-        raw = await this.pool.query(this.settings.relays, [{ kinds: [KINDS.metadata], authors: batch }], 3000);
-      } catch {
-        raw = [];
-      }
-      if (session !== this.session) return;
-      const grouped = new Map<string, { event: unknown }[]>();
-      for (const item of raw) {
-        const ev = item.event as { pubkey?: unknown };
-        if (typeof ev?.pubkey === 'string' && batch.includes(ev.pubkey)) {
-          const list = grouped.get(ev.pubkey) ?? [];
-          list.push(item);
-          grouped.set(ev.pubkey, list);
+        const mod = await this.loadProfileFetch();
+        if (session !== this.session || !this.pool) {
+          for (const pk of batch) this.profileRequests.delete(pk);
+          return;
         }
+        found = await mod.fetchProfilesForPubkeys(this.pool, batch, { primaryRelays: this.profileFetchRelays() });
+      } catch {
+        found = new Map();
+      }
+      if (session !== this.session) {
+        for (const pk of batch) this.profileRequests.delete(pk);
+        return;
       }
       let changed = false;
       for (const pk of batch) {
         this.profileRequests.delete(pk);
-        const items = grouped.get(pk);
-        const profile = items ? this.profileFromRaw(items, pk) : null;
+        const profile = found.get(pk);
         if (profile) {
           if (this.setProfile(profile)) changed = true;
           this.profileMissing.delete(pk);
@@ -4459,33 +4536,11 @@ export class App {
     if (!this.pool || !isValidPubkeyHex(pubkey)) return null;
     const session = this.session;
     try {
-      let raw = await this.pool.query(this.settings.relays, [{ kinds: [KINDS.metadata], authors: [pubkey], limit: 5 }], 3000);
+      const mod = await this.loadProfileFetch();
+      if (session !== this.session || !this.pool) return null;
+      const found = await mod.fetchProfilesForPubkeys(this.pool, [pubkey], { primaryRelays: this.profileFetchRelays() });
       if (session !== this.session) return null;
-      let profile = this.profileFromRaw(raw, pubkey);
-      if (!profile) {
-        const relayListRaw = await this.pool.query(this.settings.relays, [{ kinds: [KINDS.relayList], authors: [pubkey], limit: 5 }], 2500);
-        if (session !== this.session) return null;
-        const evs: Event[] = [];
-        for (const item of relayListRaw) {
-          const ev = validateEventShape(item.event, { maxContentChars: 2048, maxContentBytes: 2048, checkFuture: false });
-          if (ev && ev.kind === KINDS.relayList && ev.pubkey === pubkey) evs.push(ev);
-        }
-        const newest = evs.sort((a, b) => b.created_at - a.created_at)[0];
-        const readRelays: string[] = [];
-        if (newest) {
-          for (const t of newest.tags) {
-            if (t[0] === 'r' && typeof t[1] === 'string' && (t[2] === undefined || t[2] === 'read')) {
-              const u = normalizeRelayUrl(t[1], false);
-              if (u && !readRelays.includes(u) && readRelays.length < 6) readRelays.push(u);
-            }
-          }
-        }
-        if (readRelays.length) {
-          raw = await this.pool.query(readRelays, [{ kinds: [KINDS.metadata], authors: [pubkey], limit: 5 }], 3000);
-          if (session !== this.session) return null;
-          profile = this.profileFromRaw(raw, pubkey);
-        }
-      }
+      const profile = found.get(pubkey);
       if (profile) {
         const changed = this.setProfile(profile);
         this.profileMissing.delete(pubkey);
@@ -4500,27 +4555,29 @@ export class App {
 
   private onProfilesChanged(): void {
     if (!this.auth) return;
-    if (this.overlay?.type === 'profile') {
-      this.renderOverlay();
-      return;
-    }
-    if (this.overlay) return;
-    const feed = this.activeFeed();
-    if (feed) {
-      const el = this.refs?.content.querySelector<HTMLElement>('.feed-scroll');
-      if (el) this.captureFeedScroll(feed, el);
-      this.renderFeedView(feed, { restore: true });
-      this.updateChromeTitleOnly();
-    } else if (this.view === 'dms') {
-      this.saveDmViewPos();
-      this.renderDmsView();
-      this.updateChromeTitleOnly();
+    if (this.overlay?.type === 'profile') this.renderOverlay();
+    if (this.refs) {
+      if (this.view === 'home') {
+        this.renderHomeFeed();
+        this.updateChromeTitleOnly();
+      } else if (this.view === 'channel' && this.channelChat) {
+        this.rerenderChatPreserving(this.channelChat);
+      } else {
+        const feed = this.activeFeed();
+        if (feed) {
+          const el = this.refs.content.querySelector<HTMLElement>('.feed-scroll');
+          if (el) this.captureFeedScroll(feed, el);
+          this.renderFeedView(feed, { restore: true });
+          this.updateChromeTitleOnly();
+        } else if (this.view === 'dms') {
+          this.saveDmViewPos();
+          this.renderDmsView();
+          this.updateChromeTitleOnly();
+        }
+      }
     }
     this.updateProfileMini();
-    if (this.popup) {
-      // Labels in an open menu may be stale; close it safely so the next open is accurate.
-      this.closePopup(false);
-    }
+    this.refreshBlockedListDom();
     if (document.activeElement === this.refs?.composerInput && this.mode === 'insert' && this.composerText.includes('@')) {
       this.updateAutocomplete();
     }
@@ -6359,13 +6416,15 @@ export class App {
       if (this.dm.activePeer) {
         this.saveDmViewPos();
         this.saveComposerDraft();
-        this.exitComposerMode(true);
+        this.blurComposerSilently();
         this.dm.activePeer = null;
         this.ac = null;
         this.hideAutocomplete();
         this.loadComposerForView();
         this.renderDmsView();
         this.updateChrome();
+        this.persistUiState();
+        this.focusComposerForMode();
       }
       void this.backfillDms();
       return;
@@ -6376,6 +6435,8 @@ export class App {
     this.loadComposerForView();
     this.renderCurrentView();
     this.updateChrome();
+    this.persistUiState();
+    this.focusComposerForMode();
     void this.backfillDms();
   }
 
@@ -6400,7 +6461,7 @@ export class App {
       }
       this.saveDmViewPos();
       this.saveComposerDraft();
-      this.exitComposerMode(true);
+      this.blurComposerSilently();
       this.ac = null;
       this.hideAutocomplete();
       this.dm.activePeer = peer;
@@ -6410,6 +6471,8 @@ export class App {
       this.loadComposerForView();
       this.renderDmsView();
       this.updateChrome();
+      this.persistUiState();
+      this.focusComposerForMode();
       this.autoScrollDmThread(peer);
       if (!this.inboxReady) this.updateChrome();
       return true;
@@ -6423,6 +6486,8 @@ export class App {
     this.loadComposerForView();
     this.renderCurrentView();
     this.updateChrome();
+    this.persistUiState();
+    this.focusComposerForMode();
     void this.backfillDms();
     return true;
   }
@@ -7145,72 +7210,51 @@ export class App {
     return this.blocked.has(pubkey);
   }
 
-  private setBlockedName(pubkey: string, raw: string): boolean {
-    if (!this.blocked.has(pubkey)) return false;
-    const name = normalizeNickname(raw);
-    if (!name || name === 'anon' || this.blockedNames.get(pubkey) === name) return false;
-    this.blockedNames.set(pubkey, name);
-    this.persistBlocked();
-    return true;
-  }
-
   /** Fetch kind-0 profiles for blocked pubkeys so the block list can show real usernames. */
-  private async refreshBlockedProfiles(): Promise<void> {
-    if (!this.pool || !this.auth || this.blockedProfilesInFlight) return;
-    const session = this.session;
-    const pool = this.pool;
-    const now = Date.now();
-    const missing: string[] = [];
-    for (const pk of this.blocked) {
-      if (this.profiles.has(pk) || this.blockedProfileRequests.has(pk)) continue;
-      const missAt = this.profileMissing.get(pk);
-      if (missAt && now - missAt < 20_000) continue;
-      missing.push(pk);
+  private async refreshBlockedProfiles(force = false): Promise<void> {
+    if (!this.pool || !this.auth) return;
+    if (force) this.blockedProfilesForce = true;
+    if (this.blockedProfilesInFlight) {
+      this.blockedProfilesQueued = true;
+      return;
     }
-    if (!missing.length) return;
     this.blockedProfilesInFlight = true;
-    let changed = false;
+    const session = this.session;
     try {
-      for (let i = 0; i < missing.length; i += DEFAULTS.profileBatch) {
-        const batch = missing.slice(i, i + DEFAULTS.profileBatch);
-        for (const pk of batch) this.blockedProfileRequests.add(pk);
-        let raw: { event: unknown }[] = [];
-        try {
-          raw = await pool.query(this.settings.relays, [{ kinds: [KINDS.metadata], authors: batch }], 3000);
-        } catch {
-          raw = [];
-        }
+      do {
+        this.blockedProfilesQueued = false;
+        const forceNow = this.blockedProfilesForce;
+        this.blockedProfilesForce = false;
+        if (session !== this.session || !this.pool || !this.auth) return;
+        const mod = await this.loadProfileFetch();
+        if (session !== this.session || !this.pool || !this.auth) return;
+        const res = await mod.refreshBlockedProfiles(
+          this.pool,
+          {
+            blocked: this.blocked,
+            profiles: this.profiles,
+            requests: this.blockedProfileRequests,
+            missing: this.profileMissing,
+            relays: () => this.profileFetchRelays(),
+            isAlive: () => session === this.session && this.pool !== null && this.auth !== null,
+            onProfile: (profile) => this.setProfile(profile),
+          },
+          forceNow,
+        );
         if (session !== this.session) return;
-        const grouped = new Map<string, { event: unknown }[]>();
-        for (const item of raw) {
-          const ev = item.event as { pubkey?: unknown };
-          if (typeof ev?.pubkey === 'string' && batch.includes(ev.pubkey)) {
-            const list = grouped.get(ev.pubkey) ?? [];
-            list.push(item);
-            grouped.set(ev.pubkey, list);
-          }
-        }
-        for (const pk of batch) {
-          this.blockedProfileRequests.delete(pk);
-          if (!this.blocked.has(pk)) continue;
-          const items = grouped.get(pk);
-          const profile = items ? this.profileFromRaw(items, pk) : null;
-          if (profile) {
-            if (this.setProfile(profile)) changed = true;
-            this.profileMissing.delete(pk);
-            if (this.setBlockedName(pk, profile.display_name || profile.name || '')) changed = true;
-          } else {
-            this.profileMissing.set(pk, Date.now());
-          }
-        }
-      }
+        if (res.changed) this.onProfilesChanged();
+        else if (res.fetched) this.refreshBlockedListDom();
+      } while (this.blockedProfilesQueued && session === this.session);
     } finally {
       this.blockedProfilesInFlight = false;
-      if (session !== this.session) this.blockedProfileRequests.clear();
-    }
-    if (changed) {
-      this.onProfilesChanged();
-      this.refreshBlockedListDom();
+      if (session !== this.session) {
+        this.blockedProfileRequests.clear();
+        this.blockedProfilesQueued = false;
+        this.blockedProfilesForce = false;
+      } else if (this.blockedProfilesQueued) {
+        this.blockedProfilesQueued = false;
+        void this.refreshBlockedProfiles();
+      }
     }
   }
 
@@ -7240,9 +7284,10 @@ export class App {
       const knownName = this.baseName(pubkey, nicknameOverride);
       this.blocked.add(pubkey);
       if (knownName && knownName !== 'anon') this.blockedNames.set(pubkey, knownName);
+      this.profileMissing.delete(pubkey);
       this.persistBlocked();
       this.showToast(`Blocked @${name}.`, 'success', 3000);
-      void this.refreshBlockedProfiles();
+      void this.refreshBlockedProfiles(true);
     }
     this.afterFilterStateChanged();
   }
@@ -7490,7 +7535,7 @@ export class App {
       }, { disabled: isOwn, reason: isOwn ? 'You cannot block yourself' : undefined, danger: !authorIsBlocked }),
       addItem('JSON', 'file', () => {
         this.closePopup(false);
-        this.openEventJson(p, live?.msg);
+        void this.openEventJson(p, live?.msg);
       }),
       addItem('Copy', 'copy', () => {
         const raw = live?.msg.content ?? p.message.content;
@@ -7529,45 +7574,12 @@ export class App {
     first?.focus({ preventScroll: true });
   }
 
-  private openEventJson(p: MessageMenuState, liveMsg?: PublicMessage | DmMessage | ChatMessage): void {
-    const msg = liveMsg ?? p.message;
-    let obj: Record<string, unknown>;
-    if (p.scope === 'chat') {
-      const m = msg as ChatMessage;
-      obj = (m.rawEvent as unknown as Record<string, unknown>) ?? {
-        id: m.id,
-        pubkey: m.pubkey,
-        created_at: m.created_at,
-        kind: KINDS.ephemeral,
-        tags: [['g', this.channelChat?.geohash ?? ''], ...(m.nickname ? [['n', m.nickname]] : []), ['client', 'heaven']],
-        content: m.content,
-      };
-    } else if (p.scope === 'notes') {
-      const m = msg as PublicMessage;
-      obj = (m.rawEvent as unknown as Record<string, unknown>) ?? {
-        id: m.id,
-        pubkey: m.pubkey,
-        created_at: m.created_at,
-        kind: KINDS.text,
-        tags: m.tags,
-        content: m.content,
-      };
-    } else {
-      const m = msg as DmMessage;
-      obj = (m.rawEvent as Record<string, unknown>) ?? {
-        id: m.id,
-        pubkey: m.sender,
-        created_at: m.created_at,
-        kind: KINDS.dm,
-        tags: [['p', m.peer], ['client', 'heaven']],
-        content: m.content,
-      };
-    }
-    this.openOverlay({
-      type: 'json',
-      jsonTitle: `${p.scope === 'dm' ? 'DM rumor' : p.scope === 'chat' ? 'Geohash chat event' : 'Note event'} ${String(obj.id ?? '').slice(0, 12)}`,
-      jsonBody: JSON.stringify(obj, null, 2),
-    });
+  private async openEventJson(p: MessageMenuState, liveMsg?: PublicMessage | DmMessage | ChatMessage): Promise<void> {
+    const session = this.session;
+    const mod = await import('./ui/eventJson');
+    if (session !== this.session || !this.auth) return;
+    const formatted = mod.formatEventJson(p.scope, liveMsg ?? p.message, this.channelChat?.geohash ?? '');
+    this.openOverlay({ type: 'json', jsonTitle: formatted.title, jsonBody: formatted.body });
   }
 
   private reactToCurrentPopup(content: string, p: MessageMenuState): void {
@@ -7812,6 +7824,8 @@ export class App {
   private async loadProfileForOverlay(pubkey: string): Promise<void> {
     const session = this.session;
     const attemptOverlay = this.overlay;
+    const wasLoading = this.overlay?.profileLoading ?? false;
+    const before = this.profiles.get(pubkey)?.eventId ?? '';
     const profile = await this.fetchProfileFresh(pubkey);
     if (session !== this.session) return;
     if (this.overlay?.type !== 'profile' || this.overlay.pubkey !== pubkey || this.overlay !== attemptOverlay) return;
@@ -7824,6 +7838,10 @@ export class App {
     } else {
       this.overlay.profileNotFound = false;
       this.overlay.profileError = undefined;
+    }
+    if (!wasLoading && (this.profiles.get(pubkey)?.eventId ?? '') === before) {
+      this.overlayRoot.querySelector('.profile-refreshing')?.remove();
+      return;
     }
     this.renderOverlay();
   }
@@ -8203,59 +8221,7 @@ export class App {
     const { body, header } = this.overlayShell('Help', '', 'help-panel');
     const hc = this.helpContent;
     if (!hc) return;
-    const hero = createEl('section', { class: 'help-hero' });
-    hero.append(
-      hc.buildHelpLogoSvg(),
-      createEl('p', { class: 'help-tagline', text: hc.HELP_TAGLINE }),
-    );
-    const links = createEl('p', { class: 'help-links' });
-    links.append(
-      createEl('a', {
-        class: 'help-link',
-        text: hc.HELP_LINK_TEXT,
-        title: 'GitHub repository',
-        attrs: { href: hc.HELP_LINK_URL, target: '_blank', rel: 'noopener noreferrer' },
-      }),
-    );
-    hero.append(links);
-    body.append(hero);
-
-    const grid = createEl('div', { class: 'help-grid' });
-    const keySection = (title: string, items: { keys: string; action: string }[]): HTMLElement => {
-      const sec = createEl('section', { class: 'help-section' });
-      sec.append(createEl('h3', { text: title }));
-      const dl = createEl('dl', { class: 'key-list' });
-      for (const k of items) dl.append(createEl('dt', {}, createEl('kbd', { text: k.keys })), createEl('dd', { text: k.action }));
-      sec.append(dl);
-      return sec;
-    };
-    grid.append(keySection('NORMAL', hc.NORMAL_KEYS), keySection('INSERT', hc.INSERT_KEYS), keySection('GLOBAL', hc.GLOBAL_KEYS));
-
-    const menuSec = createEl('section', { class: 'help-section' });
-    menuSec.append(createEl('h3', { text: 'Message menu' }));
-    const mdl = createEl('dl', { class: 'key-list' });
-    for (const m of hc.MENU_DESCRIPTIONS) mdl.append(createEl('dt', {}, createEl('kbd', { text: m.keys })), createEl('dd', { text: m.action }));
-    menuSec.append(mdl);
-    grid.append(menuSec);
-
-    const cmdSec = createEl('section', { class: 'help-section help-wide' });
-    const cmdFold = createEl('details', { class: 'help-fold' }) as HTMLDetailsElement;
-    cmdFold.append(createEl('summary', { class: 'help-fold-summary', text: `commands (${COMMANDS.length})` }));
-    cmdFold.append(createEl('p', { class: 'help-lead', text: 'Press : or tap [ : ] · / is literal' }));
-    const cmdList = createEl('div', { class: 'cmd-list' });
-    for (const c of COMMANDS) {
-      const row = createEl('div', { class: 'cmd-row' });
-      const name = createEl('code', { class: 'cmd-name', text: `:${c.name}${c.args ? ` ${c.args}` : ''}` });
-      const desc = createEl('span', { class: 'cmd-desc', text: c.description + (c.aliases?.length ? ` (${c.aliases.map((a) => `:${a}`).join(', ')})` : '') });
-      row.append(name, desc);
-      cmdList.append(row);
-    }
-    cmdFold.append(cmdList);
-    cmdSec.append(cmdFold);
-    grid.append(cmdSec);
-
-    body.append(grid);
-    header.querySelector<HTMLElement>('.overlay-close')?.focus({ preventScroll: true });
+    hc.buildHelpBody(body, header, COMMANDS);
   }
 
   // ───────────────────────────── settings overlay ─────────────────────────────
@@ -8723,7 +8689,9 @@ export class App {
       return;
     }
     for (const pk of [...this.blocked].sort((a, b) => this.displayName(a, false).localeCompare(this.displayName(b, false)))) {
-      const name = this.displayName(pk, false);
+      const p = this.profiles.get(pk);
+      const profileName = normalizeNickname(p?.display_name || p?.name || '');
+      const name = this.displayName(pk, false, profileName || undefined);
       const row = createEl('div', { class: 'setting-row blocked-row' });
       const text = createEl('div', { class: 'setting-row-text' });
       text.append(createEl('span', { class: 'setting-name', text: name }), createEl('span', { class: 'setting-sub', text: shortNpub(this.npubFor(pk)) }));
@@ -8808,7 +8776,7 @@ export class App {
     const list = createEl('div', { class: 'setting-list blocked-list' });
     this.fillBlockedList(list);
     blockedBlock.append(list);
-    if (this.blocked.size) void this.refreshBlockedProfiles();
+    if (this.blocked.size) void this.refreshBlockedProfiles(true);
 
     // ── proof of work (outgoing + restored incoming filters) ──
     const powBlock = createEl('div', { class: 'pow-block' });
@@ -8924,6 +8892,31 @@ export class App {
 
   // ───────────────────────────── composer input & modes ─────────────────────────────
 
+  private isViewSwitchControl(node: EventTarget | null): boolean {
+    if (!(node instanceof Element)) return false;
+    return !!node.closest(
+      '.logo-btn, [data-action="open-geohash"], .footer-nav .nav-btn[aria-label="Home"], .footer-nav .nav-btn[aria-label="Join a geohash channel"], .footer-nav .nav-btn[aria-label="Direct messages"], .footer-nav .nav-btn[aria-label="Notes from every geohash"], .top-action[aria-label="Notes for this geohash"]',
+    );
+  }
+
+  private blurComposerSilently(): void {
+    if (this.composerBlurTimer !== null) {
+      window.clearTimeout(this.composerBlurTimer);
+      this.composerBlurTimer = null;
+    }
+    const input = this.refs?.composerInput;
+    if (input && document.activeElement === input) {
+      this.suppressComposerBlur = true;
+      input.blur();
+      this.suppressComposerBlur = false;
+    }
+  }
+
+  private focusComposerForMode(): void {
+    if (!this.refs || this.mode === 'normal') return;
+    this.focusComposerInputOnly();
+  }
+
   private focusComposer(): void {
     if (!this.auth || !this.refs) return;
     if (this.composerBlurTimer !== null) {
@@ -8934,6 +8927,7 @@ export class App {
     this.mode = 'insert';
     this.ac = null;
     this.commandBuffer = '';
+    this.persistUiState();
     this.renderComposerState();
     const input = this.refs.composerInput;
     input.focus({ preventScroll: true });
@@ -8958,6 +8952,7 @@ export class App {
     this.ac = null;
     this.historyIndex = -1;
     this.historyStash = '';
+    this.persistUiState();
     this.renderComposerState();
     const input = this.refs.composerInput;
     input.focus({ preventScroll: true });
@@ -10277,6 +10272,9 @@ export class App {
       this.mentionTokens = [];
       this.composerText = '';
       this.commandBuffer = '';
+      this.mode = 'normal';
+      this.savedMode = 'normal';
+      this.pendingRestoreGeohash = null;
       this.replyTo = null;
       this.identityPersistVersion++;
       this.identityStoredSecure = false;
@@ -10297,6 +10295,10 @@ export class App {
   private attachGlobalListeners(): void {
     this.globalKeyHandler = (ev: KeyboardEvent) => this.onGlobalKeyDown(ev);
     window.addEventListener('keydown', this.globalKeyHandler, true);
+    this.viewSwitchPointerHandler = (ev: PointerEvent) => {
+      this.pointerViewSwitchAt = this.isViewSwitchControl(ev.target) ? performance.now() : 0;
+    };
+    document.addEventListener('pointerdown', this.viewSwitchPointerHandler, true);
     this.resizeHandler = () => {
       if (this.popup) this.closePopup(false);
       this.updateViewportVar();
