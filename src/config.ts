@@ -69,7 +69,7 @@ export const DM_INBOX_RELAYS: string[] = [
 ];
 
 export const THEMES: { id: ThemeId; name: string; note: string }[] = [
-  { id: 'neuromancer', name: 'Neuromancer', note: 'amber' },
+  { id: 'neuromancer', name: 'Aperture', note: 'amber' },
   { id: 'coldwave', name: 'Coldwave', note: 'cyan' },
   { id: 'blade-runner', name: 'Blade Runner', note: 'neon blue' },
   { id: 'matrix', name: 'Matrix', note: 'green' },

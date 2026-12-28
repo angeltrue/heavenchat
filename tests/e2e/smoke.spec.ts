@@ -27,7 +27,7 @@ test('boot: random angel identity, Account settings with consolidated username, 
   expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
 
   await openSettings(page, 'account');
-  await expect(page.locator('.settings-tab')).toHaveText(['account', 'filters', 'appearance']);
+  await expect(page.locator('.settings-tab')).toHaveText(['account', 'filters', 'appearance', 'privacy']);
   await expect(page.locator('.id-name')).toHaveText(`@${firstHandle}`);
   await expect(page.locator('.identity-card')).toContainText('random key · memory only');
   await expect(page.locator('.identity-card')).toContainText(/npub1/);

@@ -630,7 +630,8 @@ test('Own profile picture, decluttered settings folds, Help ASCII logo + GitHub 
   await page.locator('.footer-nav .nav-btn[aria-label="Help"]').click();
   const help = page.locator('.help-panel');
   await expect(help).toBeVisible();
-  await expect(help.locator('.help-logo')).toContainText('██');
+  expect(await help.locator('.help-logo').evaluate((el) => el.tagName.toLowerCase())).toBe('svg');
+  await expect(help.locator('.help-logo')).toHaveAttribute('aria-label', 'heaven');
   await expect(help.locator('.help-tagline')).toHaveText('The future is distributed. You are the network.');
   await expect(help).not.toContainText('monochrome geohash chat');
   const link = help.locator('.help-link');
@@ -692,7 +693,7 @@ test('Themes: Coldwave/Hardwired names and legacy migration; unusual aspect-rati
   );
   await installFakeRelay(page, seed.events);
   await bootFresh(page);
-  // Neuromancer is golden amber (hue ~44°), not orange.
+  // Aperture is golden amber (hue ~44°), not orange.
   const amberHues = await page.evaluate(() => {
     const cs = getComputedStyle(document.body);
     const hue = (name: string): number => {
@@ -713,7 +714,7 @@ test('Themes: Coldwave/Hardwired names and legacy migration; unusual aspect-rati
   for (const h of amberHues) expect(h).toBeGreaterThanOrEqual(40);
   for (const h of amberHues) expect(h).toBeLessThanOrEqual(47);
   await openSettings(page, 'appearance');
-  await expect(page.locator('.theme-option .theme-name')).toHaveText(['Neuromancer', 'Coldwave', 'Blade Runner', 'Matrix', 'Burning Chrome', 'Hardwired', 'Cyberpunk 2077']);
+  await expect(page.locator('.theme-option .theme-name')).toHaveText(['Aperture', 'Coldwave', 'Blade Runner', 'Matrix', 'Burning Chrome', 'Hardwired', 'Cyberpunk 2077']);
   await page.locator('.theme-option', { hasText: 'Coldwave' }).click();
   await expect(page.locator('body')).toHaveAttribute('data-theme', 'coldwave');
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem('heaven:settings:v1') || '{}').theme)).toBe('coldwave');
@@ -957,6 +958,29 @@ test('Geohash references are clickable, old message stamps include dates, and ne
   await expect(oldRow.locator('.msg-time')).toHaveText(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
   // Today's rows stay HH:MM.
   await expect(homeMulti.locator('.msg-time')).toHaveText(/^\d{2}:\d{2}$/);
+
+  // Privacy settings: hiding timestamps removes message times, day separators and DM list times, and persists.
+  await openSettings(page, 'privacy');
+  const privacyPanel = page.locator('.settings-panel');
+  await expect(privacyPanel).toContainText('Local privacy controls');
+  const hideTs = privacyPanel.locator('#hide-timestamps');
+  await expect(hideTs).not.toBeChecked();
+  await hideTs.check();
+  await expect(page.locator('body')).toHaveClass(/hide-timestamps/);
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('heaven:settings:v1') || '{}').hideTimestamps)).toBe(true);
+  expect(await page.locator('.home-msg').first().getAttribute('aria-label')).not.toMatch(/\d{4}-\d{2}-\d{2}|\d{2}:\d{2}/);
+  await page.locator('.overlay-close').click();
+  await expect(oldRow.locator('.msg-time')).toBeHidden();
+  await expect(page.locator('.home-feed-wrap .day-sep').first()).toBeHidden();
+  await page.reload();
+  await expect(page.locator('.app-shell')).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator('body')).toHaveClass(/hide-timestamps/);
+  await expect(page.locator('.home-msg .msg-time').first()).toBeHidden();
+  await openSettings(page, 'privacy');
+  await page.locator('#hide-timestamps').uncheck();
+  await page.locator('.overlay-close').click();
+  await expect(page.locator('.home-msg .msg-time').first()).toBeVisible();
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('heaven:settings:v1') || '{}').hideTimestamps)).toBe(false);
 
   // Valid #geohash references become highlighted buttons; emails and URL fragments stay plain text.
   const links = oldRow.locator('.geohash-link');

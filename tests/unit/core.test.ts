@@ -130,7 +130,10 @@ describe('validation helpers', () => {
     expect(sanitized.crtEffects).toBe(false);
     expect(sanitized.theme).toBe('cyberpunk');
     // Refreshed scheme names and migration from the earlier theme ids.
-    expect(THEMES.map((t) => t.name)).toEqual(['Neuromancer', 'Coldwave', 'Blade Runner', 'Matrix', 'Burning Chrome', 'Hardwired', 'Cyberpunk 2077']);
+    expect(THEMES.map((t) => t.name)).toEqual(['Aperture', 'Coldwave', 'Blade Runner', 'Matrix', 'Burning Chrome', 'Hardwired', 'Cyberpunk 2077']);
+    expect(parseSettings({}).hideTimestamps).toBe(false);
+    expect(parseSettings({ hideTimestamps: true }).hideTimestamps).toBe(true);
+    expect(parseSettings({ hideTimestamps: 'yes' }).hideTimestamps).toBe(false);
     expect(parseSettings({ theme: 'ghost' }).theme).toBe('coldwave');
     expect(parseSettings({ theme: 'tron' }).theme).toBe('coldwave');
     expect(parseSettings({ theme: 'coldwave' }).theme).toBe('coldwave');

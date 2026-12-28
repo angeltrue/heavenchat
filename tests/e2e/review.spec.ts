@@ -39,11 +39,20 @@ test('review states: random identity, Account settings, Help focus trap, offline
   await expect(help).toBeVisible();
   await expect(help).toHaveAttribute('aria-modal', 'true');
   const helpLogo = await help.locator('.help-logo').evaluate((el) => {
-    const cs = getComputedStyle(el);
-    return { lineRatio: parseFloat(cs.lineHeight) / parseFloat(cs.fontSize), overflow: el.scrollWidth - el.clientWidth };
+    const r = el.getBoundingClientRect();
+    return {
+      tag: el.tagName.toLowerCase(),
+      label: el.getAttribute('aria-label'),
+      overflow: el.scrollWidth - el.clientWidth,
+      width: r.width,
+      height: r.height,
+    };
   });
-  expect(helpLogo.lineRatio).toBeLessThanOrEqual(1.05);
+  expect(helpLogo.tag).toBe('svg');
+  expect(helpLogo.label).toBe('heaven');
   expect(helpLogo.overflow).toBeLessThanOrEqual(1);
+  expect(helpLogo.width).toBeGreaterThan(150);
+  expect(helpLogo.height).toBeGreaterThan(20);
   expect(await page.evaluate(() => getComputedStyle(document.body, '::after').display)).toBe('none');
   expect(await page.evaluate(() => !!document.activeElement?.closest('.overlay-panel'))).toBe(true);
   for (let i = 0; i < 10; i++) {
@@ -77,7 +86,7 @@ test('review states: random identity, Account settings, Help focus trap, offline
   // Appearance: seven renamed monochrome schemes, each 24 distinct shades, persisted with the effects toggle.
   await openSettings(page, 'appearance');
   await expect(page.locator('.theme-option')).toHaveCount(7);
-  await expect(page.locator('.theme-option .theme-name')).toHaveText(['Neuromancer', 'Coldwave', 'Blade Runner', 'Matrix', 'Burning Chrome', 'Hardwired', 'Cyberpunk 2077']);
+  await expect(page.locator('.theme-option .theme-name')).toHaveText(['Aperture', 'Coldwave', 'Blade Runner', 'Matrix', 'Burning Chrome', 'Hardwired', 'Cyberpunk 2077']);
   const before = await page.evaluate(() => getComputedStyle(document.body).getPropertyValue('--c1').trim());
   await page.locator('.theme-option', { hasText: 'Matrix' }).click();
   await expect(page.locator('body')).toHaveAttribute('data-theme', 'matrix');
@@ -97,8 +106,8 @@ test('review states: random identity, Account settings, Help focus trap, offline
   await page.locator('#visual-effects').check();
   await expect(page.locator('body')).not.toHaveClass(/crt-off/);
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem('heaven:settings:v1') || '{}').effects)).toBe(true);
-  // Switch back to the default amber scheme so later screenshots stay amber.
-  await page.locator('.theme-option', { hasText: 'Neuromancer' }).click();
+  // Switch back to the default Aperture amber scheme so later screenshots stay amber.
+  await page.locator('.theme-option', { hasText: 'Aperture' }).click();
   await expect(page.locator('body')).toHaveAttribute('data-theme', 'neuromancer');
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem('heaven:settings:v1') || '{}').theme)).toBe('neuromancer');
   await page.keyboard.press('Escape');
@@ -254,6 +263,8 @@ test('phone audit: every visible control has an accessible name and primary cont
   await audit('settings filters');
   await page.locator('.settings-tab', { hasText: 'appearance' }).tap();
   await audit('settings appearance');
+  await page.locator('.settings-tab', { hasText: 'privacy' }).tap();
+  await audit('settings privacy');
   await page.locator('.overlay-close').tap();
   await expect(page.locator('.settings-panel')).toHaveCount(0);
 });

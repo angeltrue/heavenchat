@@ -261,6 +261,13 @@ body {
   -webkit-text-size-adjust: 100%;
 }
 
+/* privacy: hide timestamps across every message view */
+body.hide-timestamps .msg-time,
+body.hide-timestamps .day-sep,
+body.hide-timestamps .dm-item-time {
+  display: none !important;
+}
+
 /* static CRT scanlines + vignette; never animated */
 body::after {
   content: "";
@@ -3787,21 +3794,18 @@ body:has(.overlay-backdrop) #toast-root {
   border-bottom: 1px dashed var(--line-soft);
 }
 
-.help-logo {
-  margin: 0 0 4px;
+svg.help-logo {
+  display: block !important;
+  width: min(100%, 360px);
+  height: auto;
   max-width: 100%;
-  overflow-x: auto;
+  margin: 0 0 6px;
+  overflow: visible;
   color: var(--amber-bright);
-  font-family: var(--mono);
-  font-size: 10px;
-  line-height: 1;
-  letter-spacing: 0;
-  font-variant-ligatures: none;
-  white-space: pre;
-  text-shadow: var(--glow);
+  filter: drop-shadow(0 0 3px var(--c15));
 }
 
-/* Keep the dense block-art logo crisp instead of moire-striped on small/high-DPR screens. */
+/* Keep the vector logo crisp and remove horizontal overflow/scanlines while Help is open. */
 body:has(.help-panel)::after {
   display: none;
 }
@@ -3918,10 +3922,22 @@ body:has(.help-panel)::after {
   }
 
   .composer-hint {
-    height: 26px;
+    /* Fixed two-line height so long mode hints wrap instead of clipping on narrow phones,
+       while every view/mode keeps the same footer height. */
+    height: 40px;
     padding: 3px 1ch;
+    display: flex;
+    align-items: center;
     font-size: 12px;
-    line-height: 19px;
+    line-height: 16px;
+    white-space: normal;
+    overflow: hidden;
+    text-overflow: clip;
+  }
+
+  .composer-hint .hint-text {
+    display: block;
+    width: 100%;
   }
 
   .status-bar {
@@ -4074,15 +4090,21 @@ body:has(.help-panel)::after {
   }
 
   .msg-more {
-    right: 0;
-    /* Center the 44px touch target's glyph on the first text line (not the row bottom). */
+    /* Center the 44px touch target's glyph on the first line and align it to the row's right edge
+       (the row's 44px right padding already reserves this gutter). */
+    right: -44px;
     top: calc((19.5px - 44px) / 2);
     width: 44px;
     height: 44px;
     line-height: 44px;
-    text-align: center;
+    text-align: right;
     opacity: 1;
     font-size: 14px;
+  }
+
+  /* Home rows have no ... trigger, so keep their compact padding and let long messages use the width. */
+  .home-msg {
+    padding-right: 1.5ch;
   }
 
 
@@ -4362,10 +4384,10 @@ body:has(.help-panel)::after {
     align-items: center;
   }
 
-  .help-logo {
-    font-size: clamp(9px, 2.85vw, 11px);
-    line-height: 1;
-    text-shadow: none;
+  svg.help-logo {
+    width: min(100%, 360px);
+    max-width: 100%;
+    filter: none;
   }
 
   .user-row {

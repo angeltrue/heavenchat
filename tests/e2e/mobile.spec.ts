@@ -13,6 +13,8 @@ test('touch flow: random boot, paste key, geohash chat sheet and hug, DMs, full-
   await switchIdentity(page, seed.identities.me.nsec, 'Tester');
   await expect(page.locator('.home-feed-wrap')).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+  // Home rows have no ... trigger, so they keep compact padding instead of a 44px right gutter.
+  expect(await page.locator('.home-msg').first().evaluate((el) => parseFloat(getComputedStyle(el).paddingRight))).toBeLessThanOrEqual(20);
 
   // Join through the footer Join control with touch input (Home has no join form).
   await expect(page.locator('#home-join-input')).toHaveCount(0);
@@ -52,29 +54,48 @@ test('touch flow: random boot, paste key, geohash chat sheet and hug, DMs, full-
   const helpMobile = page.locator('.help-panel');
   await expect(helpMobile).toBeVisible({ timeout: 10_000 });
   const helpLogoMetrics = await helpMobile.locator('.help-logo').evaluate((el) => {
-    const cs = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
     return {
-      fontSize: parseFloat(cs.fontSize),
-      lineRatio: parseFloat(cs.lineHeight) / parseFloat(cs.fontSize),
+      tag: el.tagName.toLowerCase(),
+      label: el.getAttribute('aria-label'),
+      width: r.width,
+      height: r.height,
       overflow: el.scrollWidth - el.clientWidth,
     };
   });
-  expect(helpLogoMetrics.fontSize).toBeGreaterThanOrEqual(9);
-  expect(helpLogoMetrics.lineRatio).toBeLessThanOrEqual(1.05);
+  expect(helpLogoMetrics.tag).toBe('svg');
+  expect(helpLogoMetrics.label).toBe('heaven');
+  expect(helpLogoMetrics.width).toBeGreaterThan(150);
+  expect(helpLogoMetrics.height).toBeGreaterThan(20);
   expect(helpLogoMetrics.overflow).toBeLessThanOrEqual(1);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
   expect(await page.evaluate(() => getComputedStyle(document.body, '::after').display)).toBe('none');
   await helpMobile.locator('.overlay-close').tap();
   await expect(helpMobile).toHaveCount(0);
   await expect(page.locator('.mode-chip')).toContainText('NORMAL');
-  // The message menu trigger stays on the text line on phones (touch target is still 44px).
+  // The mode hint above the input wraps inside a fixed two-line height instead of clipping on phones.
+  const hintMetrics = await page.locator('.composer-hint').evaluate((el) => ({
+    whiteSpace: getComputedStyle(el).whiteSpace,
+    scrollW: el.scrollWidth,
+    clientW: el.clientWidth,
+    scrollH: el.scrollHeight,
+    clientH: el.clientHeight,
+  }));
+  expect(hintMetrics.whiteSpace).not.toBe('nowrap');
+  expect(hintMetrics.scrollW).toBeLessThanOrEqual(hintMetrics.clientW + 1);
+  expect(hintMetrics.scrollH).toBeLessThanOrEqual(hintMetrics.clientH + 1);
+  await expect(page.locator('.composer-hint')).toContainText('Esc leaves the channel');
+  // The message menu trigger stays on the text line at the row's right edge (touch target still 44px).
   const firstChatMore = page.locator('.chat-msg .msg-more').first();
   const moreBox = await firstChatMore.boundingBox();
   expect(moreBox).not.toBeNull();
   expect(moreBox!.width).toBeGreaterThanOrEqual(43.5);
   expect(moreBox!.height).toBeGreaterThanOrEqual(43.5);
   const firstFlowBox = (await page.locator('.chat-msg .msg-flow').first().boundingBox())!;
+  const firstRowBox = (await page.locator('.chat-msg').first().boundingBox())!;
   const moreCenterY = moreBox!.y + moreBox!.height / 2;
   expect(Math.abs(moreCenterY - (firstFlowBox.y + 10))).toBeLessThanOrEqual(4);
+  expect(Math.abs(firstRowBox.x + firstRowBox.width - (moreBox!.x + moreBox!.width))).toBeLessThanOrEqual(3);
 
   // Tap a geohash chat message → bottom sheet inside the viewport; reactions are supported.
   const bobMsg = page.locator('.chat-msg', { hasText: 'hello from the geohash room' }).first();
@@ -132,7 +153,7 @@ test('touch flow: random boot, paste key, geohash chat sheet and hug, DMs, full-
   await page.locator('.footer-nav .nav-btn[aria-label="Settings"]').tap();
   const settings = page.locator('.settings-panel');
   await expect(settings).toBeVisible();
-  await expect(settings.locator('.settings-tab')).toHaveText(['account', 'filters', 'appearance']);
+  await expect(settings.locator('.settings-tab')).toHaveText(['account', 'filters', 'appearance', 'privacy']);
   expect((await page.locator('.overlay-head').boundingBox())!.height).toBe(channelHeadH);
   const box = await settings.boundingBox();
   expect(box).not.toBeNull();
@@ -146,6 +167,17 @@ test('touch flow: random boot, paste key, geohash chat sheet and hug, DMs, full-
   await expect(page.locator('#pow-bits')).toHaveValue('12');
   await expect(page.locator('#pow-public-min')).toHaveValue('0');
   await expect(page.locator('#pow-dm-min')).toHaveValue('0');
+  // Privacy > Hide timestamps hides times/day separators and persists locally.
+  await settings.locator('.settings-tab', { hasText: 'privacy' }).tap();
+  const hideTs = settings.locator('#hide-timestamps');
+  await expect(hideTs).toBeVisible();
+  await hideTs.check();
+  await expect(page.locator('body')).toHaveClass(/hide-timestamps/);
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('heaven:settings:v1') || '{}').hideTimestamps)).toBe(true);
+  await expect(page.locator('.dm-item .dm-item-time').first()).toBeHidden();
+  await hideTs.uncheck();
+  await expect(page.locator('.dm-item .dm-item-time').first()).toBeVisible();
+  await settings.locator('.settings-tab', { hasText: 'filters' }).tap();
   expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
   await page.waitForTimeout(180);
   await page.screenshot({ path: `test-results/screens/${testInfo.project.name}-settings.png` });

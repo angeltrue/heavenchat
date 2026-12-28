@@ -211,7 +211,7 @@ test('Notes browser: profile viewer, consolidated username, block/unblock, word 
   await expect(page.locator('.pow-form .form-msg')).toContainText('8 bits');
   await expect(page.locator('.pow-form .form-msg')).toContainText('4 bits');
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem('heaven:settings:v1') || '{}'))).toEqual({
-    powBits: 14, powPublicMin: 8, powDmMin: 4, effects: true, theme: 'neuromancer',
+    powBits: 14, powPublicMin: 8, powDmMin: 4, effects: true, theme: 'neuromancer', hideTimestamps: false,
   });
   await dismissToast(page);
   await page.waitForTimeout(120);

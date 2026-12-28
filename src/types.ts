@@ -35,6 +35,8 @@ export interface Settings {
   };
   crtEffects: boolean;
   theme: ThemeId;
+  /** Privacy: hide message timestamps and day separators across all views. */
+  hideTimestamps: boolean;
 }
 
 export interface Profile {
@@ -216,7 +218,7 @@ export interface OverlayState {
   settingsTab?: SettingsTab;
 }
 
-export type SettingsTab = 'account' | 'filters' | 'appearance';
+export type SettingsTab = 'account' | 'filters' | 'appearance' | 'privacy';
 
 export interface MentionToken {
   start: number;

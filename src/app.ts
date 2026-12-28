@@ -489,6 +489,7 @@ export class App {
   private settingsFolds = new Set<string>();
   private helpContent: {
     HELP_LOGO: string;
+    buildHelpLogoSvg: () => SVGSVGElement;
     HELP_TAGLINE: string;
     HELP_LINK_TEXT: string;
     HELP_LINK_URL: string;
@@ -737,6 +738,7 @@ export class App {
       powDmMin: this.settings.pow.dmMin,
       effects: this.settings.crtEffects,
       theme: this.settings.theme,
+      hideTimestamps: this.settings.hideTimestamps,
     };
     if (!storageSet(this.storage, STORAGE_KEYS.settings, JSON.stringify(payload))) {
       this.warnStorageOnce('Could not save settings. Changes apply for this session only.');
@@ -763,7 +765,9 @@ export class App {
 
   private applyVisual(): void {
     document.body.classList.toggle('crt-off', !this.settings.crtEffects);
+    document.body.classList.toggle('hide-timestamps', this.settings.hideTimestamps);
     document.body.dataset.theme = this.settings.theme;
+    this.refreshMessageAriaLabels();
   }
 
   private isWordFiltered(text: string): boolean {
@@ -3350,6 +3354,18 @@ export class App {
     return box;
   }
 
+  private messageAria(base: string, createdAt: number): string {
+    return this.settings.hideTimestamps ? base : `${base}, ${formatFullTime(createdAt)}`;
+  }
+
+  private refreshMessageAriaLabels(): void {
+    document.querySelectorAll<HTMLElement>('.msg[data-aria-base]').forEach((el) => {
+      const base = el.dataset.ariaBase ?? '';
+      const createdAt = Number(el.dataset.createdAt ?? 0);
+      el.setAttribute('aria-label', createdAt > 0 ? this.messageAria(base, createdAt) : base);
+    });
+  }
+
   // ───────────────────────────── home (all logged geohash chat messages) ─────────────────────────────
 
   private homeMessageName(nickname: string | undefined, pubkey: string): string {
@@ -3364,10 +3380,11 @@ export class App {
     const action = this.isActionContent(stored.content);
     const display = this.homeMessageName(stored.nickname, stored.pubkey);
     const fullTime = formatFullTime(stored.created_at);
+    const ariaBase = `Message from ${display} in #${geohash}`;
     const row = createEl('article', {
       class: `msg home-msg u${color}${action ? ' action-line' : ''}`,
-      attrs: { 'aria-label': `Message from ${display} in #${geohash}, ${fullTime}` },
-      dataset: { messageId: stored.id, author: stored.pubkey, createdAt: String(stored.created_at), day: dayKey(dtime), scope: 'home' },
+      attrs: { 'aria-label': this.messageAria(ariaBase, stored.created_at) },
+      dataset: { messageId: stored.id, author: stored.pubkey, createdAt: String(stored.created_at), day: dayKey(dtime), scope: 'home', ariaBase },
     });
     const body = createEl('div', { class: 'msg-body' });
     const flow = createEl('div', { class: 'msg-flow' });
@@ -3562,11 +3579,12 @@ export class App {
     const action = this.isActionContent(bodyText);
     const display = this.chatName(msg.pubkey, msg.nickname, true);
     const fullTime = formatFullTime(msg.created_at);
+    const ariaBase = `Message from ${display}`;
     const row = createEl('article', {
       class: `msg chat-msg u${color}${own ? ' own' : ''}${action ? ' action-line' : ''}`,
       tabIndex: 0,
-      attrs: { 'aria-label': `Message from ${display}, ${fullTime}` },
-      dataset: { messageId: msg.id, author: msg.pubkey, createdAt: String(msg.created_at), day: dayKey(dtime), scope: 'chat' },
+      attrs: { 'aria-label': this.messageAria(ariaBase, msg.created_at) },
+      dataset: { messageId: msg.id, author: msg.pubkey, createdAt: String(msg.created_at), day: dayKey(dtime), scope: 'chat', ariaBase },
     });
     const body = createEl('div', { class: 'msg-body' });
     if (quoted) body.append(this.buildQuotedReplyEl(quoted));
@@ -4782,11 +4800,12 @@ export class App {
     const dtime = displayTime(msg.created_at);
     const action = this.isActionContent(msg.content);
     const fullTime = formatFullTime(msg.created_at);
+    const ariaBase = `Message from ${this.displayName(msg.pubkey, true, msg.nickname)}`;
     const row = createEl('article', {
       class: `msg u${color}${own ? ' own' : ''}${action ? ' action-line' : ''}`,
       tabIndex: 0,
-      attrs: { 'aria-label': `Message from ${this.displayName(msg.pubkey, true, msg.nickname)}, ${fullTime}` },
-      dataset: { messageId: msg.id, author: msg.pubkey, createdAt: String(msg.created_at), day: dayKey(dtime), scope: 'notes' },
+      attrs: { 'aria-label': this.messageAria(ariaBase, msg.created_at) },
+      dataset: { messageId: msg.id, author: msg.pubkey, createdAt: String(msg.created_at), day: dayKey(dtime), scope: 'notes', ariaBase },
     });
 
     const body = createEl('div', { class: 'msg-body' });
@@ -4862,11 +4881,12 @@ export class App {
     const bodyText = quoted ? quoted.body : msg.content;
     const action = this.isActionContent(bodyText);
     const fullTime = formatFullTime(msg.created_at);
+    const ariaBase = `Message from ${this.displayName(msg.sender)}`;
     const row = createEl('article', {
       class: `msg dm-msg u${color}${own ? ' own' : ''}${action ? ' action-line' : ''}`,
       tabIndex: 0,
-      attrs: { 'aria-label': `Message from ${this.displayName(msg.sender)}, ${fullTime}` },
-      dataset: { messageId: msg.id, author: msg.sender, peer, createdAt: String(msg.created_at), day: dayKey(dtime), scope: 'dm' },
+      attrs: { 'aria-label': this.messageAria(ariaBase, msg.created_at) },
+      dataset: { messageId: msg.id, author: msg.sender, peer, createdAt: String(msg.created_at), day: dayKey(dtime), scope: 'dm', ariaBase },
     });
 
     const body = createEl('div', { class: 'msg-body' });
@@ -7470,10 +7490,9 @@ export class App {
     const { body, header } = this.overlayShell('Help', 'keys / commands / about', 'help-panel');
     const hc = this.helpContent;
     if (!hc) return;
-    const logoText = hc.HELP_LOGO;
     const hero = createEl('section', { class: 'help-hero' });
     hero.append(
-      createEl('pre', { class: 'help-logo', text: logoText, attrs: { 'aria-label': 'heaven' } }),
+      hc.buildHelpLogoSvg(),
       createEl('p', { class: 'help-tagline', text: hc.HELP_TAGLINE }),
     );
     const links = createEl('p', { class: 'help-links' });
@@ -7547,9 +7566,10 @@ export class App {
       { id: 'account', label: 'account' },
       { id: 'filters', label: 'filters' },
       { id: 'appearance', label: 'appearance' },
+      { id: 'privacy', label: 'privacy' },
     ];
     const activeTab = ov.settingsTab && tabNames.some((t) => t.id === ov.settingsTab) ? ov.settingsTab : 'account';
-    const { body, panel, header } = this.overlayShell('Settings', 'account / filters / appearance', 'settings-panel');
+    const { body, panel, header } = this.overlayShell('Settings', tabNames.map((t) => t.label).join(' / '), 'settings-panel');
     const tabs = createEl('div', { class: 'settings-tabs', role: 'tablist', attrs: { 'aria-label': 'Settings sections' } });
     for (const t of tabNames) {
       const b = createEl('button', {
@@ -7584,6 +7604,9 @@ export class App {
         break;
       case 'appearance':
         content.append(this.renderAppearanceSettings());
+        break;
+      case 'privacy':
+        content.append(this.renderPrivacySettings());
         break;
     }
     body.append(tabs, content);
@@ -8161,6 +8184,34 @@ export class App {
     txt.append(createEl('span', { class: 'check-title', text: 'Scanlines and glow' }), createEl('span', { class: 'check-desc', text: 'Static overlay and text glow on accents. No animation.' }));
     row.append(cb, txt);
     wrap.append(row);
+    return wrap;
+  }
+
+  private renderPrivacySettings(): HTMLElement {
+    const wrap = createEl('div', { class: 'settings-section privacy-section' });
+    wrap.append(
+      createEl('h3', { text: 'Privacy' }),
+      createEl('p', { class: 'settings-lead', text: 'Local privacy controls. Stored in this browser only; messages and profiles on relays are unchanged.' }),
+    );
+    wrap.append(createEl('h4', { text: 'Timestamps' }));
+    const row = createEl('label', { class: 'check-row setting-toggle', attrs: { for: 'hide-timestamps' } });
+    const cb = createEl('input', { id: 'hide-timestamps', type: 'checkbox' }) as HTMLInputElement;
+    cb.checked = this.settings.hideTimestamps;
+    cb.addEventListener('change', () => {
+      this.settings.hideTimestamps = cb.checked;
+      this.applyVisual();
+      this.persistSettings();
+    });
+    const txt = createEl('span', { class: 'check-text' });
+    txt.append(
+      createEl('span', { class: 'check-title', text: 'Hide timestamps' }),
+      createEl('span', { class: 'check-desc', text: 'Hide message times, DM list times and day separators in Home, chat, Notes and DMs.' }),
+    );
+    row.append(cb, txt);
+    wrap.append(
+      row,
+      createEl('p', { class: 'settings-note', text: 'Only affects what this client displays; event created_at times still travel in Nostr events.' }),
+    );
     return wrap;
   }
 

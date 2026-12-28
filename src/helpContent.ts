@@ -7,6 +7,60 @@ export const HELP_LOGO = [
   '╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝  ╚═══╝  ╚══════╝╚═╝  ╚═══╝',
 ].join('\n');
 
+/** Vector outlines for the ASCII-art logo glyphs (cell width 1229, baseline 1705, row height 2320). */
+export const HELP_LOGO_GLYPHS: Record<string, string> = {
+  '█': 'M1229 -615H0V1705H1229Z',
+  '╗': 'M867 880V-615H722V735H-10V880ZM507 -615H362V375H-10V520H507Z',
+  '║': 'M362 1705H507V-615H362ZM722 1705H867V-615H722Z',
+  '╔': 'M362 880H1239V735H507V-615H362ZM722 520H1239V375H867V-615H722Z',
+  '═': 'M-10 735V880H1239V735ZM-10 375V520H1239V375Z',
+  '╝': 'M867 375H-10V520H722V1705H867ZM362 1705H507V735H-10V880H362Z',
+  '╚': 'M362 1705H507V520H1239V375H362ZM722 1705H867V880H1239V735H722Z',
+};
+export const HELP_LOGO_CELL_W = 1229;
+export const HELP_LOGO_CELL_H = 2320;
+export const HELP_LOGO_BASELINE = 1705;
+
+/** Build the Help wordmark as DPR-independent vector outlines (no font metrics, no overflow). */
+export function buildHelpLogoSvg(): SVGSVGElement {
+  const NS = 'http://www.w3.org/2000/svg';
+  const lines = HELP_LOGO.split('\n');
+  const cols = Math.max(...lines.map((l) => l.length));
+  const cw = HELP_LOGO_CELL_W;
+  const lh = HELP_LOGO_CELL_H;
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('class', 'help-logo');
+  svg.setAttribute('viewBox', `0 0 ${cols * cw} ${lines.length * lh}`);
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', 'heaven');
+  svg.setAttribute('preserveAspectRatio', 'xMinYMin meet');
+  const defs = document.createElementNS(NS, 'defs');
+  const glyphs = new Set(lines.join('').split('').filter((ch) => ch !== ' '));
+  for (const ch of glyphs) {
+    const d = HELP_LOGO_GLYPHS[ch];
+    if (!d) continue;
+    const p = document.createElementNS(NS, 'path');
+    p.setAttribute('id', `help-logo-glyph-${ch.codePointAt(0)!.toString(16)}`);
+    p.setAttribute('d', d);
+    defs.append(p);
+  }
+  svg.append(defs);
+  const group = document.createElementNS(NS, 'g');
+  group.setAttribute('fill', 'currentColor');
+  lines.forEach((line, row) => {
+    for (let col = 0; col < line.length; col++) {
+      const ch = line[col]!;
+      if (ch === ' ' || !HELP_LOGO_GLYPHS[ch]) continue;
+      const use = document.createElementNS(NS, 'use');
+      use.setAttribute('href', `#help-logo-glyph-${ch.codePointAt(0)!.toString(16)}`);
+      use.setAttribute('transform', `translate(${col * cw} ${row * lh + HELP_LOGO_BASELINE}) scale(1 -1)`);
+      group.append(use);
+    }
+  });
+  svg.append(group);
+  return svg;
+}
+
 export const HELP_TAGLINE = 'The future is distributed. You are the network.';
 export const HELP_LINK_TEXT = 'github.com/angeltrue/heavenchat';
 export const HELP_LINK_URL = 'https://github.com/angeltrue/heavenchat';

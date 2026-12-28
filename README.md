@@ -58,7 +58,8 @@ Pass `--host 0.0.0.0` to `./start.sh` to expose the dev server on your network.
 - **DMs:** NIP-17 encrypted messages with kind-10050/NIP-65 relay discovery, Bitchat/glub dual-format compatibility, click-to-load media, and historical replay that stays read.
 - **Identity and signers:** remembered random `angelNNNN` key, local key import/export, NIP-07 extension, and lazy NIP-46 remote signer.
 - **Media:** metadata-stripped JPEG uploads to Blossom (BUD-02) encrypted with AES-256-GCM, plus public profile picture upload.
-- **Filters and appearance:** word filter, blocked users, NIP-13 proof-of-work (worker-mined outgoing DM wraps, incoming minimums), seven monochrome 24-shade schemes, and a scanlines/glow toggle.
+- **Filters and appearance:** word filter, blocked users, NIP-13 proof-of-work (worker-mined outgoing DM wraps, incoming minimums), seven monochrome 24-shade schemes (default **Aperture** amber), and a scanlines/glow toggle.
+- **Privacy:** a Privacy settings tab with **Hide timestamps**, which hides message times, DM list times, day separators and timestamp screen-reader labels locally while leaving protocol events unchanged.
 - **Vim-style shell:** NORMAL/INSERT/COMMAND modes, footer-only navigation, `:` commands, message menu, and panic wipe (`Ctrl+Shift+X`, `ZQ`, `:panic`).
 
 ## Keys and commands
@@ -84,7 +85,7 @@ Pass `--host 0.0.0.0` to `./start.sh` to expose the dev server on your network.
 
 ## Development and deployment
 
-- Checks: `npm run lint`, `npm run typecheck`, `npm test` (68 unit tests), `npm run test:e2e` (205 collected: 58 pass, 147 device-gated skips), `npm run check:bundle` (initial JS 99.30 KB gzip, budget 100 KB).
+- Checks: `npm run lint`, `npm run typecheck`, `npm test` (68 unit tests), `npm run test:e2e` (205 collected: 58 pass, 147 device-gated skips), `npm run check:bundle` (initial JS 99.78 KB gzip, budget 100 KB).
 - Pushes to `main` deploy automatically to GitHub Pages via `.github/workflows/deploy.yml`. The workflow builds with `PAGES_BASE=/heavenchat/` so assets resolve under the project subpath, runs checks, and deploys the artifact. Local builds use `/`.
 - Enable **Settings → Pages → Source: GitHub Actions** once in the repository. GitHub Pages ignores `public/_headers`, but the built-in `<meta>` CSP and referrer policy still apply.
 - Protocol notes: [`docs/PROTOCOL_COMPATIBILITY.md`](docs/PROTOCOL_COMPATIBILITY.md) · Verification log: [`docs/VERIFICATION.md`](docs/VERIFICATION.md).
